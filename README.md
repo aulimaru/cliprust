@@ -27,7 +27,7 @@ For help, run `cliprust -h`.
 
 ### Init
 
-First, initialize with `wl-paste --watch cliprust store` to listen for changes on the primary clipboard and store them. Call this once per session, for example, in the Hyprland config:
+First, initialize with `wl-paste --watch cliprust store` to listen for changes on the clipboard and store them. Call this once per session, for example, in the Hyprland config:
 
 ```
 exec-once = wl-paste --watch cliprust store
@@ -43,7 +43,9 @@ cliprust list | wofi -d | cliprust decode | wl-copy
 
 #### Show Thumbnails
 
-cliprust stores thumbnails interactively every time you copy an image. To display them, use `-g`
+For image entries recognized by cliprust, it attempts to generate thumbnails.
+If thumbnail generation fails, the entry remains usable with a regular preview.
+To display them, use `-g`
 
 An example usage with `wofi` to show thumbnails:
 
@@ -54,7 +56,7 @@ cliprust -g wofi list | wofi -d -I | cliprust decode | wl-copy
 An example usage with `rofi` to show thumbnails:
 
 ``` sh
-cliprust -g rofi list | rofi -dmenu -show-icons
+cliprust -g rofi list | rofi -dmenu -show-icons | cliprust decode | wl-copy
 ```
 
 ### Delete Old Entry
@@ -73,7 +75,38 @@ cliprust clear
 
 A default config will be generated when the code is first executed at `$XDG_CONFIG_HOME/cliprust/config.toml` or `$HOME/.config/cliprust/config.toml`.
 
-Use the config file to set the directory where the history files are stored and to define default values, so you don't need to pass arguments each time.
+Use the config file to set the directory where the history files are stored and to define default values, so you don't need to pass arguments each time. All supported options are:
+
+```toml
+db_dir_path = "~/.local/share/cliprust"
+max_dedupe_depth = 100
+max_items = 750
+preview_width = 100
+generate_thumb = "None"
+rebuild_db_on_corrupt = false
+rebuild_on_access_failure = false
+```
+
+- `db_dir_path`: Directory used to store the database, clipboard content files, thumbnails, and lock file. Paths beginning with `~/` are expanded relative to the home directory.
+- `max_dedupe_depth`: Number of recent entries checked when avoiding duplicate content. The default is `100`.
+- `max_items`: Maximum number of entries kept in history. When this limit is reached, the oldest entry is removed. The default is `750`.
+- `preview_width`: Maximum character width used for text previews. The default is `100`.
+- `generate_thumb`: Thumbnail display format. Supported values are `"None"`, `"Wofi"`, and `"Rofi"`. Thumbnail generation is attempted for recognized image entries; failures fall back to a regular preview. The default is `"None"`.
+- `rebuild_db_on_corrupt`: Rebuild the database from numeric content files when the persisted database cannot be read. The default is `false`.
+- `rebuild_on_access_failure`: Rebuild the database after an operation detects a missing referenced content file or a file-removal failure. The default is `false`.
+
+The corresponding command-line options override values from the config file for the current invocation:
+
+```text
+-c, --config <FILE>
+-d, --db-path <FILE>
+-m, --max-dedupe-depth <N>
+-i, --max-items <N>
+-p, --max-preview-width <N>
+-g, --generate-thumb <none|wofi|rofi>
+-r, --rebuild-db
+    --rebuild-on-access-failure
+```
 
 For example, to make cliprust show thumbnails for `wofi` by default, set:
 
