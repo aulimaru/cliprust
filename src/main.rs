@@ -11,44 +11,52 @@ use std::path::PathBuf;
 #[command(
     name = "cliprust",
     version = "0.1.0",
+    propagate_version = true,
     about = "A command line tool to manage clipboard history written in rust"
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
 
-    #[arg(short, long, value_name = "FILE")]
+    #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    #[arg(short, long, value_name = "FILE")]
+    #[arg(short, long, global = true, value_name = "FILE")]
     db_path: Option<PathBuf>,
 
-    #[arg(short = 'm', long)]
+    #[arg(short = 'm', long, global = true)]
     max_dedupe_depth: Option<usize>,
 
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, global = true)]
     max_items: Option<usize>,
 
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, global = true)]
     max_preview_width: Option<usize>,
 
-    #[arg(short = 'g', long)]
+    #[arg(short = 'g', long, global = true)]
     generate_thumb: Option<ThumbMode>,
 
-    #[arg(short = 't', long)]
+    #[arg(short = 't', long, global = true)]
     header: Option<String>,
 
     #[arg(
         long,
+        global = true,
         help = "Synchronize history files and directories to disk before returning (adds latency)"
     )]
     sync_writes: bool,
 
-    #[arg(short = 'r', long, help = "Rebuild database from disk files")]
+    #[arg(
+        short = 'r',
+        long,
+        global = true,
+        help = "Rebuild database from disk files"
+    )]
     rebuild_db: bool,
 
     #[arg(
         long,
+        global = true,
         help = "Rebuild db when a referenced file is missing during access"
     )]
     rebuild_on_access_failure: bool,
@@ -366,8 +374,22 @@ fn load_history(
 
 #[cfg(test)]
 mod tests {
-    use super::get_index;
+    use super::{get_index, Cli, Commands};
+    use clap::Parser;
     use std::io;
+
+    #[test]
+    fn global_options_parse_on_either_side_of_the_subcommand() {
+        for args in [
+            ["cliprust", "-i", "20", "list", "--sync-writes"],
+            ["cliprust", "--sync-writes", "list", "--max-items", "20"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.cmd, Commands::List));
+            assert_eq!(cli.max_items, Some(20));
+            assert!(cli.sync_writes);
+        }
+    }
 
     #[test]
     fn index_ignores_binary_preview() {
