@@ -12,8 +12,11 @@ use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Debug, Deserialize, Serialize)]
 pub enum ThumbMode {
+    #[serde(alias = "wofi")]
     Wofi,
+    #[serde(alias = "rofi")]
     Rofi,
+    #[serde(alias = "none")]
     None,
 }
 
@@ -305,6 +308,25 @@ mod tests {
         assert!(!config.sync_writes);
         assert!(!config.rebuild_db_on_corrupt);
         assert!(!config.rebuild_on_access_failure);
+    }
+
+    #[test]
+    fn thumbnail_modes_accept_both_spellings_and_serialize_with_initial_capitals() {
+        for (lowercase, original, mode) in [
+            ("wofi", "Wofi", ThumbMode::Wofi),
+            ("rofi", "Rofi", ThumbMode::Rofi),
+            ("none", "None", ThumbMode::None),
+        ] {
+            for spelling in [lowercase, original] {
+                let config: Config =
+                    toml::from_str(&format!("generate_thumb = '{spelling}'")).unwrap();
+                assert_eq!(config.generate_thumb, mode);
+            }
+            assert_eq!(
+                toml::Value::try_from(mode).unwrap().as_str(),
+                Some(original)
+            );
+        }
     }
 
     #[test]
