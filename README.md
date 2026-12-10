@@ -2,17 +2,18 @@
 
 cliprust is a Wayland clipboard history manager written in Rust, inspired by
 [cliphist](https://github.com/sentriz/cliphist). It stores each clipboard entry as
-a file and works in shell pipelines with `wl-paste`, `wl-copy`, and pickers such
-as Wofi or Rofi.
+a file. Use the native GTK panel to search and copy entries, or combine the CLI
+with `wl-paste`, `wl-copy` and a picker such as Wofi or Rofi.
 
 ## Features
 
 - Store text, images, and other clipboard data with byte-exact decoding by default.
 - Select, decode, delete, and recover history entries.
-- Show image thumbnails in Wofi and Rofi.
+- Preview images and WAV waveforms in the native panel, Wofi, and Rofi.
+- Inspect audio duration, ZIP entry counts, and PDF versions before copying.
 - Keep large clipboard entries without duplicating matching recent content.
-- Skip clipboard events marked sensitive and redact recognizable credentials
-  from history previews.
+- Skip producer-marked sensitive events by default and optionally retain only
+  lengths for sensitive captures.
 
 ## Install
 
@@ -28,7 +29,9 @@ To install a local checkout:
 cargo install --path .
 ```
 
-The examples below also require `wl-clipboard` and the chosen picker.
+Install `wl-clipboard` for Wayland capture and copying. To use the native panel,
+install GTK 3 and PyGObject for Python 3.11 or later. External pickers such as
+Wofi and Rofi can also be used with the CLI.
 
 ## Get started
 
