@@ -90,6 +90,22 @@ cliprust clear
 Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
 content files and numbered thumbnails left by interrupted operations.
 
+To expire entries older than 30 days, run `cliprust expire --older-than 30d`.
+Use a positive whole number followed by `s`, `m`, `h`, `d`, or `w` for seconds,
+minutes, hours, days, or weeks. Age is measured from the content file's
+modification time. Promoting an older duplicate updates that time. Storing a
+duplicate that is already newest does not update it.
+
+Only indexed entries strictly older than the cutoff and their referenced
+thumbnails are removed. Entries at the cutoff or in the future are kept, as
+are unindexed files. If the index is missing or corrupt, or an indexed content
+file is missing, `expire` reports an error before removing anything. It skips
+automatic recovery and rejects `--rebuild-db`.
+
+`expire` saves the updated index before deleting files. If file removal fails,
+fix the reported filesystem error and pass the affected entry number to
+`cliprust delete` to retry cleanup.
+
 `cliprust last` and `cliprust second-last` show the most recent entries. To copy a
 known entry directly:
 
@@ -169,10 +185,9 @@ readable in its history file and through `decode`. New files use Unix permission
 `0600` and new database directories use `0700`; these do not isolate processes
 running as the same user.
 
-Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+Listing history automatically upgrades old preview metadata and preserves the
+original content files. To return to an older cliprust binary, use its
+`--rebuild-db` option to reconstruct compatible metadata.
 
 ## Persistence and recovery
 
@@ -189,8 +204,8 @@ A later invocation with `--sync-writes` does not flush all earlier asynchronous
 stores. Read-only commands do not synchronize history except when committing a
 required preview metadata upgrade.
 
-Missing metadata is rebuilt automatically from numeric content files. To rebuild
-damaged metadata explicitly:
+Listing history or storing an entry automatically rebuilds missing metadata
+from numeric content files. To rebuild damaged metadata explicitly:
 
 ```sh
 cliprust --rebuild-db list
