@@ -4,7 +4,7 @@ mod sensitive;
 use clap::Parser;
 use clap::Subcommand;
 use config::ThumbMode;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -58,7 +58,20 @@ struct Cli {
 enum Commands {
     Store,
     List,
-    Decode,
+    Decode {
+        /// Decode one selected entry per input line, in selection order
+        #[arg(long)]
+        multiple: bool,
+
+        /// Write this text between entries (default: newline, may be empty)
+        #[arg(
+            long,
+            value_name = "TEXT",
+            requires = "multiple",
+            allow_hyphen_values = true
+        )]
+        separator: Option<String>,
+    },
     Delete,
     Clear,
     Last,
@@ -78,10 +91,15 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+struct Selection {
+    indices: Vec<usize>,
+    separator: String,
+}
+
 enum PreparedCommand {
     Store(Vec<u8>),
     List,
-    Decode(usize),
+    Decode(Selection),
     Delete(usize),
     Clear,
     Last,
@@ -92,7 +110,7 @@ enum PreparedCommand {
 enum Output {
     None,
     List,
-    Entry(std::fs::File),
+    Entries(Vec<std::fs::File>, String),
     Line(Option<String>),
     Debug,
 }
@@ -163,9 +181,12 @@ fn run(args: Cli) -> io::Result<bool> {
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
         PreparedCommand::List => Ok(Output::List),
-        PreparedCommand::Decode(index) => clipboard_hist
-            .open_entry(index, &config)
-            .map(Output::Entry)
+        PreparedCommand::Decode(selection) => selection
+            .indices
+            .into_iter()
+            .map(|index| clipboard_hist.open_entry(index, &config))
+            .collect::<io::Result<_>>()
+            .map(|files| Output::Entries(files, selection.separator))
             .map_err(|error| with_context(error, "failed to decode entry")),
         PreparedCommand::Delete(index) => clipboard_hist
             .delete_entry(index, &config)
@@ -203,7 +224,7 @@ fn run(args: Cli) -> io::Result<bool> {
         return Ok(true);
     }
 
-    // The history is an owned snapshot, and decode's file is already open.
+    // The history is an owned snapshot, and all selected files are already open.
     // Slow consumers therefore do not prevent another process from storing.
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
@@ -240,26 +261,56 @@ fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
     }
 }
 
-fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
+fn read_command(command: Commands, reader: &mut impl BufRead) -> io::Result<PreparedCommand> {
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
-            let mut input = Vec::new();
-            reader
-                .read_to_end(&mut input)
-                .map_err(|error| with_context(error, "failed to read standard input"))?;
-            match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
-                Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
-                _ => unreachable!(),
-            }
+        Commands::Store => Ok(PreparedCommand::Store(read_input(reader)?)),
+        Commands::Decode {
+            multiple,
+            separator,
+        } => {
+            let indices = if multiple {
+                read_selected_indices(reader)?
+            } else {
+                vec![get_index(&read_input(reader)?)?]
+            };
+            Ok(PreparedCommand::Decode(Selection {
+                indices,
+                separator: separator.unwrap_or_else(|| "\n".into()),
+            }))
         }
+        Commands::Delete => get_index(&read_input(reader)?).map(PreparedCommand::Delete),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),
     }
+}
+
+fn read_input(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut input = Vec::new();
+    reader
+        .read_to_end(&mut input)
+        .map_err(|error| with_context(error, "failed to read standard input"))?;
+    Ok(input)
+}
+
+fn read_selected_indices(reader: &mut impl BufRead) -> io::Result<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut row = Vec::new();
+    while reader.read_until(b'\n', &mut row)? != 0 {
+        if row != b"\n" && row != b"\r\n" {
+            indices.push(get_index(&row)?);
+        }
+        row.clear();
+    }
+    if indices.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty selection",
+        ));
+    }
+    Ok(indices)
 }
 
 fn write_output(
@@ -277,8 +328,13 @@ fn write_output(
             }
             history.list_entries(config, writer)?;
         }
-        Output::Entry(mut file) => {
-            io::copy(&mut file, writer)?;
+        Output::Entries(files, separator) => {
+            for (position, mut file) in files.into_iter().enumerate() {
+                if position > 0 {
+                    writer.write_all(separator.as_bytes())?;
+                }
+                io::copy(&mut file, writer)?;
+            }
         }
         Output::Line(line) => {
             if let Some(header) = header {
