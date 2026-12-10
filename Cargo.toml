@@ -2,6 +2,11 @@
 name = "cliprust"
 version = "0.1.0"
 edition = "2021"
+description = "A command-line clipboard history manager for Wayland that works with wl-clipboard, Wofi, and Rofi"
+repository = "https://github.com/aulimaru/cliprust"
+license-file = "LICENSE"
+keywords = ["clipboard", "wayland", "wl-clipboard", "wofi", "rofi"]
+categories = ["command-line-utilities"]
 
 [profile.release]
 lto = "thin"
