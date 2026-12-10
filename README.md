@@ -115,8 +115,9 @@ rebuild_on_access_failure = false
 - `preview_width`: Maximum displayed preview characters. Sensitive placeholders
   remain fully visible.
 - `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Recognized images receive PNG
-  thumbnails of up to 256 by 256 pixels; failures retain a regular preview and
-  the original content.
+  thumbnails of up to 256 by 256 pixels. Thumbnails follow the image's embedded
+  orientation when the decoder supports it. If thumbnail generation fails, the
+  entry keeps a regular preview. In both cases, `decode` returns the original bytes.
 - `sync_writes`: Synchronize affected history files and directories before
   returning. Defaults to `false`; see persistence below.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to

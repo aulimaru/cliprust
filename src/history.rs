@@ -1,6 +1,7 @@
 use crate::config::{Config, ThumbMode};
 use crate::sensitive::{is_sensitive, POLICY_VERSION, REDACTED_PREVIEW};
 use bincode::Options;
+use image::{DynamicImage, ImageDecoder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -721,6 +722,21 @@ fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
     Ok(files)
 }
 
+fn decode_thumbnail(
+    mut decoder: impl ImageDecoder,
+    mut limits: image::Limits,
+) -> image::ImageResult<DynamicImage> {
+    // Match ImageReader::decode's budget for the pixel buffer and decoder.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation().ok();
+    let mut thumbnail = DynamicImage::from_decoder(decoder)?.thumbnail(256, 256);
+    if let Some(orientation) = orientation {
+        thumbnail.apply_orientation(orientation);
+    }
+    Ok(thumbnail)
+}
+
 fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<String> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -729,15 +745,22 @@ fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<Str
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().ok()?;
-    let image = image.thumbnail(256, 256);
+    let thumbnail = if reader.format() == Some(image::ImageFormat::Tiff) {
+        // In image 0.25.5 the boxed reader forwards Exif metadata but misses
+        // the TIFF decoder's orientation override, which reads the TIFF tag.
+        let decoder = image::codecs::tiff::TiffDecoder::new(reader.into_inner()).ok()?;
+        decode_thumbnail(decoder, limits)
+    } else {
+        reader.limits(limits.clone());
+        decode_thumbnail(reader.into_decoder().ok()?, limits)
+    }
+    .ok()?;
     // Always encode as PNG: not every recognized input format has an encoder.
     let file = format!("{index}.png");
     let directory = config.db_dir_path.join("thumbs");
     create_private_dir(&directory).ok()?;
     atomic_write(&directory.join(&file), true, config.sync_writes, |output| {
-        image
+        thumbnail
             .write_to(output, image::ImageFormat::Png)
             .map_err(io::Error::other)
     })
@@ -1471,6 +1494,27 @@ mod tests {
         history.clear(&test.config).unwrap();
         history.save(&test.config).unwrap();
         assert!(!thumbnail.exists());
+    }
+
+    #[test]
+    fn exif_orientation_rotates_the_thumbnail_and_preserves_source_bytes() {
+        // Both images have a black left half, a white right half, and a
+        // 90-degree clockwise display orientation.
+        for source in [
+            include_bytes!("../tests/fixtures/rotate90.jpg").as_slice(),
+            include_bytes!("../tests/fixtures/rotate90.tiff").as_slice(),
+        ] {
+            let test = TestHistory::new();
+            let mut history = ClipboardHistory::new();
+            history.add_entry(source, &test.config).unwrap();
+
+            let path = &test.config.db_dir_path;
+            let thumbnail = image::open(path.join("thumbs/1.png")).unwrap().to_luma8();
+            assert_eq!(thumbnail.dimensions(), (128, 256));
+            assert!(thumbnail.get_pixel(64, 64)[0] < 32);
+            assert!(thumbnail.get_pixel(64, 192)[0] > 224);
+            assert_eq!(fs::read(path.join("1")).unwrap(), source);
+        }
     }
 
     #[test]
