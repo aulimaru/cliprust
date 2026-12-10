@@ -170,6 +170,40 @@ impl Entry {
         Ok(Some(file))
     }
 
+    fn repair_thumbnail(&self, config: &Config) -> io::Result<()> {
+        let Some(name) = self.preview.thumbnail() else {
+            return Ok(());
+        };
+        if self.preview.is_redacted() {
+            return Ok(());
+        }
+        let directory = config.db_dir_path.join("thumbs");
+        let missing_directory = match fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => false,
+            Ok(_) => return Err(invalid_data("thumbs is not a directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(()),
+            Ok(_) => return Err(invalid_data("thumbnail is not a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let (original, _) = self.open(config, None)?;
+        write_thumbnail(
+            io::BufReader::new(original),
+            &path,
+            false,
+            config.sync_writes,
+        )?;
+        if missing_directory && config.sync_writes {
+            sync_directory(&config.db_dir_path)?;
+        }
+        Ok(())
+    }
+
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         // A missing/failed thumbnail must never prevent deleting clipboard data.
         remove_if_exists(&path.join(self.file.to_string()))?;
@@ -205,11 +239,15 @@ impl Preview {
         )
     }
 
+    fn is_redacted(&self) -> bool {
+        self.text() == REDACTED_PREVIEW || (!self.has_current_policy() && is_sensitive(self.text()))
+    }
+
     fn refresh_cache(&mut self) -> bool {
         if self.has_current_policy() {
             return false;
         }
-        let redact = self.text() == REDACTED_PREVIEW || is_sensitive(self.text());
+        let redact = self.is_redacted();
         let cached_text = |text: &mut String| {
             if redact {
                 REDACTED_PREVIEW.to_owned()
@@ -233,7 +271,7 @@ impl Preview {
         // Legacy/stale previews remain safe before migration. Current previews
         // reuse their persisted classification instead of scanning on each list.
         // Return before thumbnail formatting so redacted images cannot show icons.
-        if text == REDACTED_PREVIEW || (!self.has_current_policy() && is_sensitive(text)) {
+        if self.is_redacted() {
             return format!("{index}\t{REDACTED_PREVIEW}");
         }
         // Sanitize old database previews as well as newly stored ones. Control
@@ -299,7 +337,9 @@ impl Preview {
             }
         };
         if kind.is_some_and(|kind| kind.matcher_type() == infer::MatcherType::Image) {
-            if let Some(file) = try_generate_thumb(bytes, index, config) {
+            let file = format!("{index}.png");
+            let path = config.db_dir_path.join("thumbs").join(&file);
+            if write_thumbnail(Cursor::new(bytes), &path, true, config.sync_writes).is_ok() {
                 return Self::CheckedThumb(preview, file, POLICY_VERSION);
             }
         }
@@ -453,6 +493,23 @@ impl ClipboardHistory {
             }
         }
         Ok(())
+    }
+
+    pub fn repair_thumbnails(&self, config: &Config) -> io::Result<()> {
+        let mut failures = Vec::new();
+        for index in &self.history {
+            if let Err(error) = self.bytes_map[index].repair_thumbnail(config) {
+                failures.push(format!("entry {index}: {error}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "thumbnail repair failed:\n{}",
+                failures.join("\n")
+            )))
+        }
     }
 
     pub fn delete_entry(&mut self, index: usize, config: &Config) -> io::Result<()> {
@@ -721,28 +778,28 @@ fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
     Ok(files)
 }
 
-fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<String> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+fn write_thumbnail(
+    source: impl io::BufRead + io::Seek,
+    path: &Path,
+    replace: bool,
+    sync_writes: bool,
+) -> io::Result<()> {
+    let mut reader = image::ImageReader::new(source).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
+    let image = reader
+        .decode()
+        .map_err(|_| invalid_data("could not decode original image within thumbnail limits"))?;
     let image = image.thumbnail(256, 256);
     // Always encode as PNG: not every recognized input format has an encoder.
-    let file = format!("{index}.png");
-    let directory = config.db_dir_path.join("thumbs");
-    create_private_dir(&directory).ok()?;
-    atomic_write(&directory.join(&file), true, config.sync_writes, |output| {
+    atomic_write(path, replace, sync_writes, |output| {
         image
             .write_to(output, image::ImageFormat::Png)
             .map_err(io::Error::other)
     })
-    .ok()?;
-    Some(file)
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -1471,6 +1528,85 @@ mod tests {
         history.clear(&test.config).unwrap();
         history.save(&test.config).unwrap();
         assert!(!thumbnail.exists());
+    }
+
+    #[test]
+    fn repair_uses_the_existing_index_and_continues_after_a_missing_original() {
+        use clap::Parser;
+
+        let mut test = TestHistory::new();
+        test.config.max_items = 1;
+        test.config.rebuild_on_access_failure = true;
+        test.config.rebuild_db_on_corrupt = true;
+        let path = &test.config.db_dir_path;
+        let config_file = test.directory.join("config.toml");
+        test.config.to_file(&config_file).unwrap();
+        let repair = || {
+            crate::run(crate::Cli::parse_from([
+                Path::new("cliprust"),
+                Path::new("--config"),
+                &config_file,
+                Path::new("repair-thumbnails"),
+            ]))
+        };
+
+        // A missing index must not trigger a rebuild or import an orphan.
+        let original = png();
+        fs::write(path.join("6"), &original).unwrap();
+        assert!(repair().is_err());
+        assert!(!path.join("db").exists());
+        let mut history = ClipboardHistory::new();
+        for (index, preview) in [
+            (
+                1,
+                Preview::CheckedThumb("image".into(), "1.png".into(), POLICY_VERSION),
+            ),
+            (2, Preview::Thumb("image".into(), "2.jpg".into())),
+            (
+                3,
+                Preview::Thumb("password=SYNTHETIC_DO_NOT_USE".into(), "3.png".into()),
+            ),
+            (4, Preview::CheckedText("image".into(), POLICY_VERSION)),
+            (5, Preview::Thumb("image".into(), "5.png".into())),
+        ] {
+            history.history.push(index);
+            history.bytes_map.insert(
+                index,
+                Entry {
+                    file: index,
+                    preview,
+                },
+            );
+        }
+        history.index_counter = 6;
+        history.save(&test.config).unwrap();
+        let index_bytes = fs::read(path.join("db")).unwrap();
+        for index in [2, 3, 4] {
+            fs::write(path.join(index.to_string()), &original).unwrap();
+        }
+        let thumbs = path.join("thumbs");
+        create_private_dir(&thumbs).unwrap();
+        fs::write(thumbs.join("5.png"), b"existing thumbnail").unwrap();
+
+        let error = repair().unwrap_err();
+        assert!(error.to_string().contains("entry 1:"));
+        let repaired = fs::read(thumbs.join("2.jpg")).unwrap();
+        assert_eq!(
+            image::guess_format(&repaired).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert_eq!(image::load_from_memory(&repaired).unwrap().width(), 256);
+        assert_eq!(fs::read(path.join("2")).unwrap(), original);
+        assert_eq!(fs::read(path.join("db")).unwrap(), index_bytes);
+        assert_eq!(
+            fs::read(thumbs.join("5.png")).unwrap(),
+            b"existing thumbnail"
+        );
+        assert_eq!(fs::read_dir(&thumbs).unwrap().count(), 2);
+
+        fs::write(path.join("1"), &original).unwrap();
+        assert!(repair().unwrap());
+        assert!(thumbs.join("1.png").is_file());
     }
 
     #[test]
