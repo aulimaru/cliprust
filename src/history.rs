@@ -480,17 +480,15 @@ impl ClipboardHistory {
     }
 
     pub fn last(&self, config: &Config) -> Option<String> {
-        let index = self.history.last()?;
-        Some(
-            self.bytes_map
-                .get(index)?
-                .preview
-                .to_preview(*index, config),
-        )
+        self.nth(1, config)
     }
 
     pub fn second_last(&self, config: &Config) -> Option<String> {
-        let index = self.history.get(self.history.len().checked_sub(2)?)?;
+        self.nth(2, config)
+    }
+
+    pub fn nth(&self, n: usize, config: &Config) -> Option<String> {
+        let index = self.history.get(self.history.len().checked_sub(n)?)?;
         Some(
             self.bytes_map
                 .get(index)?
@@ -975,6 +973,23 @@ mod tests {
             fs::read(test.config.db_dir_path.join("1")).unwrap(),
             b"first"
         );
+    }
+
+    #[test]
+    fn nth_uses_one_based_recency_after_promotion() {
+        let test = TestHistory::new();
+        let mut history = ClipboardHistory::new();
+        for content in [b"first".as_slice(), b"second", b"third", b"first"] {
+            history.add_entry(content, &test.config).unwrap();
+        }
+        for (n, expected) in [
+            (1, Some("1\tfirst")),
+            (2, Some("3\tthird")),
+            (3, Some("2\tsecond")),
+            (4, None),
+        ] {
+            assert_eq!(history.nth(n, &test.config).as_deref(), expected);
+        }
     }
 
     #[test]
