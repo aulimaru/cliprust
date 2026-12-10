@@ -205,11 +205,22 @@ impl Preview {
         )
     }
 
+    fn redacted_text(&self) -> &str {
+        let text = self.text();
+        // Current previews reuse their persisted classification. Legacy and
+        // stale previews must be checked before either filtering or rendering.
+        if !self.has_current_policy() && is_sensitive(text) {
+            REDACTED_PREVIEW
+        } else {
+            text
+        }
+    }
+
     fn refresh_cache(&mut self) -> bool {
         if self.has_current_policy() {
             return false;
         }
-        let redact = self.text() == REDACTED_PREVIEW || is_sensitive(self.text());
+        let redact = self.redacted_text() == REDACTED_PREVIEW;
         let cached_text = |text: &mut String| {
             if redact {
                 REDACTED_PREVIEW.to_owned()
@@ -229,11 +240,9 @@ impl Preview {
     }
 
     fn to_preview(&self, index: usize, config: &Config) -> String {
-        let text = self.text();
-        // Legacy/stale previews remain safe before migration. Current previews
-        // reuse their persisted classification instead of scanning on each list.
+        let text = self.redacted_text();
         // Return before thumbnail formatting so redacted images cannot show icons.
-        if text == REDACTED_PREVIEW || (!self.has_current_policy() && is_sensitive(text)) {
+        if text == REDACTED_PREVIEW {
             return format!("{index}\t{REDACTED_PREVIEW}");
         }
         // Sanitize old database previews as well as newly stored ones. Control
@@ -446,9 +455,21 @@ impl ClipboardHistory {
         }
     }
 
-    pub fn list_entries(&self, config: &Config, output: &mut impl Write) -> io::Result<()> {
+    pub fn list_entries(
+        &self,
+        config: &Config,
+        query: Option<&str>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let query = query.filter(|text| !text.is_empty()).map(str::to_lowercase);
         for index in self.history.iter().rev() {
             if let Some(entry) = self.bytes_map.get(index) {
+                if let Some(query) = &query {
+                    let text = sanitize_preview(entry.preview.redacted_text());
+                    if !text.to_lowercase().contains(query.as_str()) {
+                        continue;
+                    }
+                }
                 writeln!(output, "{}", entry.preview.to_preview(*index, config))?;
             }
         }
@@ -1350,6 +1371,39 @@ mod tests {
         encoded.push(0);
         fs::write(test.config.db_dir_path.join("db"), encoded).unwrap();
         assert!(ClipboardHistory::from_file(&test.config.db_dir_path).is_err());
+    }
+
+    #[test]
+    fn list_query_searches_only_the_full_displayable_preview() {
+        let mut test = TestHistory::new();
+        test.config.preview_width = 4;
+        test.config.generate_thumb = ThumbMode::Rofi;
+        let mut history = ClipboardHistory::new();
+        history
+            .add_entry(b"raw file contents", &test.config)
+            .unwrap();
+        history.bytes_map.get_mut(&1).unwrap().preview =
+            Preview::Thumb("note\nCAFÉ".into(), "1.png".into());
+        history.add_entry(b"password=hidden", &test.config).unwrap();
+        history
+            .add_entry("next café".as_bytes(), &test.config)
+            .unwrap();
+
+        let list = |query| {
+            let mut output = Vec::new();
+            history
+                .list_entries(&test.config, Some(query), &mut output)
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
+        let row = format!("1\tnote...\0icon\x1f{}\n", thumbnail.display());
+        assert_eq!(list("AfÉ"), format!("3\tnext...\n{row}"));
+        assert_eq!(list("↵ café"), row);
+        assert_eq!(list("SENSITIVE"), format!("2\t{REDACTED_PREVIEW}\n"));
+        for query in ["raw file contents", "hidden", "\ncafé", "1", "icon", "..."] {
+            assert_eq!(list(query), "", "unexpected match for {query:?}");
+        }
     }
 
     #[test]

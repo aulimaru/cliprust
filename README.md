@@ -50,6 +50,11 @@ Select a previous entry with Wofi and copy its original content:
 cliprust list | wofi -d | cliprust decode | wl-copy
 ```
 
+Use `cliprust list --query 'meeting'` to list entries whose stored preview
+contains “meeting”, ignoring case. Matching uses the sanitized, redacted preview
+before `preview_width` shortens it. A sensitive entry matches only text in
+`[sensitive content]`.
+
 To show image thumbnails with Wofi or Rofi:
 
 ```sh
