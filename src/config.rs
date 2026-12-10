@@ -87,6 +87,9 @@ impl Config {
             db_dir_path: Option<PathBuf>,
             #[serde(flatten)]
             config: Config,
+            // Capture keys left over after the flattened Config consumes its fields.
+            #[serde(flatten)]
+            unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
         }
 
         let config_str = std::fs::read_to_string(path).map_err(|e| {
@@ -101,6 +104,15 @@ impl Config {
                 format!("failed to parse config {}: {e}", path.display()),
             )
         })?;
+        if let Some(key) = parsed.unknown.keys().next() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unknown config key `{key}` in {}. See the README Configuration section for valid keys.",
+                    path.display()
+                ),
+            ));
+        }
         let db_dir_path = match parsed.db_dir_path {
             Some(path) => path,
             None => default_db_dir_path()?,
@@ -271,6 +283,19 @@ mod tests {
         let err = Config::from_file(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn misspelled_database_key_reports_config_path_and_key() {
+        let dir = TestDir::new();
+        let path = dir.0.join("config.toml");
+        std::fs::write(&path, "max_items = 17\ndb_dir_pth = 'history'\n").unwrap();
+
+        let err = crate::load_config(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let message = err.to_string();
+        assert!(message.contains("db_dir_pth"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
     }
 
     #[test]
