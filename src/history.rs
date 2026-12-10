@@ -581,7 +581,32 @@ impl ClipboardHistory {
         }
     }
 
-    pub fn from_file(path: &Path) -> io::Result<Self> {
+    pub fn load(config: &Config, force_rebuild: bool) -> io::Result<Self> {
+        if force_rebuild {
+            eprintln!("Rebuilding database from disk files...");
+        }
+        let previous_counter = match Self::from_file(&config.db_dir_path) {
+            Ok(history) if !force_rebuild => return Ok(history),
+            Ok(history) => Some(history.index_counter),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidData
+                    && (force_rebuild || config.rebuild_db_on_corrupt) =>
+            {
+                eprintln!("Warning: db corrupt or incompatible ({error}). Rebuilding from disk...");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let mut rebuilt = Self::rebuild_from_dir(&config.db_dir_path, config)?;
+        if let Some(counter) = previous_counter {
+            rebuilt.index_counter = rebuilt.index_counter.max(counter);
+        }
+        rebuilt.save(config)?;
+        Ok(rebuilt)
+    }
+
+    fn from_file(path: &Path) -> io::Result<Self> {
         let encoded = fs::read(path.join("db"))?;
         // Match the original bincode encoding, but reject trailing garbage and
         // bound deserialization by the actual file size.
@@ -998,6 +1023,28 @@ mod tests {
         let rebuilt =
             ClipboardHistory::rebuild_from_dir(&test.config.db_dir_path, &test.config).unwrap();
         assert_eq!(rebuilt.history, [2, 1]);
+    }
+
+    #[test]
+    fn explicit_rebuild_recovers_file_order_and_skips_deleted_ids() {
+        let test = TestHistory::new();
+        let config = &test.config;
+        let mut history = ClipboardHistory::new();
+        for content in [b"one", b"two", b"end"] {
+            history.add_entry(content, config).unwrap();
+        }
+        history.delete_entry(3, config).unwrap();
+        history.save(config).unwrap();
+
+        // Make the directory order differ from the saved order.
+        File::open(config.db_dir_path.join("2"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        ClipboardHistory::load(config, true).unwrap();
+        let mut reloaded = ClipboardHistory::load(config, false).unwrap();
+        reloaded.add_entry(b"next", config).unwrap();
+        assert_eq!(reloaded.history, [2, 1, 4]);
     }
 
     #[test]
@@ -1449,12 +1496,10 @@ mod tests {
             fs::read(test.config.db_dir_path.join("notes.txt")).unwrap(),
             b"unrelated"
         );
-        assert!(
-            ClipboardHistory::rebuild_from_dir(&test.config.db_dir_path, &test.config)
-                .unwrap()
-                .history
-                .is_empty()
-        );
+        let mut rebuilt = ClipboardHistory::load(&test.config, true).unwrap();
+        assert!(rebuilt.history.is_empty());
+        rebuilt.add_entry(b"after clear", &test.config).unwrap();
+        assert_eq!(rebuilt.history, [2]);
     }
 
     #[test]

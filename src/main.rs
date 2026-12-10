@@ -147,7 +147,7 @@ fn run(args: Cli) -> io::Result<bool> {
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|error| with_context(error, "failed to acquire database lock"))?;
 
-    let mut clipboard_hist = load_history(&config, args.rebuild_db)
+    let mut clipboard_hist = history::ClipboardHistory::load(&config, args.rebuild_db)
         .map_err(|error| with_context(error, "failed to load history"))?;
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
@@ -330,38 +330,6 @@ fn save_history(
     history
         .save(config)
         .map_err(|error| with_context(error, "failed to save history"))
-}
-
-fn load_history(
-    config: &config::Config,
-    force_rebuild: bool,
-) -> io::Result<history::ClipboardHistory> {
-    if force_rebuild {
-        eprintln!("Rebuilding database from disk files...");
-        let mut hist = history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, config)?;
-        hist.save(config)?;
-        return Ok(hist);
-    }
-
-    match history::ClipboardHistory::from_file(&config.db_dir_path) {
-        Ok(hist) => Ok(hist),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut hist =
-                history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, config)?;
-            hist.save(config)?;
-            Ok(hist)
-        }
-        Err(error)
-            if config.rebuild_db_on_corrupt && error.kind() == io::ErrorKind::InvalidData =>
-        {
-            eprintln!("Warning: db corrupt or incompatible ({error}). Rebuilding from disk...");
-            let mut hist =
-                history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, config)?;
-            hist.save(config)?;
-            Ok(hist)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]

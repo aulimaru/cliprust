@@ -189,3 +189,8 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+With valid metadata, `--rebuild-db` keeps new entry IDs above previously issued
+IDs, even after you delete the newest entry or clear the history. If metadata
+is missing or corrupt, the next ID is one above the highest ID found in the
+directory, or 1 if no content files remain.
