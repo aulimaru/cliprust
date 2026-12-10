@@ -98,11 +98,12 @@ enum Output {
 }
 
 fn run(args: Cli) -> io::Result<bool> {
-    // wl-paste --watch binds this state to the offered clipboard contents,
-    // including x-kde-passwordManagerHint. Skip before reading sensitive stdin
-    // or creating/loading any configuration or history files.
+    // Ignore these wl-paste notifications before touching stdin, config, or history.
     if matches!(args.cmd, Commands::Store)
-        && std::env::var_os("CLIPBOARD_STATE").is_some_and(|state| state == "sensitive")
+        && matches!(
+            std::env::var("CLIPBOARD_STATE").as_deref(),
+            Ok("nil" | "clear" | "sensitive")
+        )
     {
         return Ok(true);
     }

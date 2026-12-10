@@ -38,6 +38,10 @@ Start one watcher per Wayland session:
 wl-paste --watch cliprust store
 ```
 
+`store` skips `wl-paste` events with `CLIPBOARD_STATE` set to `nil`, `clear`, or
+`sensitive` before reading stdin or loading configuration. Clearing the clipboard
+preserves history. Use `cliprust clear` to erase it.
+
 For example, add this to a Hyprland configuration:
 
 ```text
