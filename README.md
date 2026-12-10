@@ -44,6 +44,10 @@ For example, add this to a Hyprland configuration:
 exec-once = wl-paste --watch cliprust store
 ```
 
+To add a file to history, run `cliprust store --file PATH`. This reads the
+file's exact bytes and applies the same privacy and deduplication rules as
+standard input. Both forms skip empty or ASCII-whitespace-only input.
+
 Select a previous entry with Wofi and copy its original content:
 
 ```sh
@@ -140,10 +144,10 @@ history directory.
 ## Privacy
 
 Clipboard events marked `CLIPBOARD_STATE=sensitive` are skipped before reading
-stdin or creating history files. With a `wl-paste` version that forwards
-`x-kde-passwordManagerHint` as this state, the normal watcher excludes marked
-password-manager content. Producers that do not forward the signal cannot be
-identified from raw stdin alone.
+stdin, opening an input file, or loading configuration or history. When
+`wl-paste` forwards `x-kde-passwordManagerHint` as this state, the watcher
+excludes marked password-manager content. The raw input bytes alone do not
+carry this signal.
 
 Recognizable keys, tokens, credential assignments, private keys, and password-like
 or encoded opaque content are displayed as `[sensitive content]`. The entry

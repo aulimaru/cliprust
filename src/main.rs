@@ -56,7 +56,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    Store,
+    Store {
+        /// Read clipboard data from this file (defaults to standard input).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
     List,
     Decode,
     Delete,
@@ -99,9 +103,9 @@ enum Output {
 
 fn run(args: Cli) -> io::Result<bool> {
     // wl-paste --watch binds this state to the offered clipboard contents,
-    // including x-kde-passwordManagerHint. Skip before reading sensitive stdin
+    // including x-kde-passwordManagerHint. Skip before reading either source
     // or creating/loading any configuration or history files.
-    if matches!(args.cmd, Commands::Store)
+    if matches!(args.cmd, Commands::Store { .. })
         && std::env::var_os("CLIPBOARD_STATE").is_some_and(|state| state == "sensitive")
     {
         return Ok(true);
@@ -241,19 +245,20 @@ fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
 }
 
 fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
+    let mut read_stdin = || -> io::Result<Vec<u8>> {
+        let mut input = Vec::new();
+        reader
+            .read_to_end(&mut input)
+            .map_err(|error| with_context(error, "failed to read standard input"))?;
+        Ok(input)
+    };
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
-            let mut input = Vec::new();
-            reader
-                .read_to_end(&mut input)
-                .map_err(|error| with_context(error, "failed to read standard input"))?;
-            match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
-                Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
-                _ => unreachable!(),
-            }
-        }
+        Commands::Store { file: Some(path) } => std::fs::read(&path)
+            .map(PreparedCommand::Store)
+            .map_err(|error| with_context(error, &format!("failed to read {}", path.display()))),
+        Commands::Store { file: None } => read_stdin().map(PreparedCommand::Store),
+        Commands::Decode => get_index(&read_stdin()?).map(PreparedCommand::Decode),
+        Commands::Delete => get_index(&read_stdin()?).map(PreparedCommand::Delete),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
