@@ -1,10 +1,111 @@
-//! Conservative preview classification, not a guarantee that arbitrary secrets
-//! can be recognized. No input is copied, logged, or retained by this module.
+//! Heuristics for identifying credentials in clipboard text.
+
+use std::io::{self, Read};
 
 pub const REDACTED_PREVIEW: &str = "[sensitive content]";
 // Increment whenever detection or preview sanitization rules change. Persisted
 // previews with an older policy must be checked before their cached status is used.
-pub const POLICY_VERSION: u32 = 1;
+pub const POLICY_VERSION: u32 = 3;
+
+// Use the same sniff window on an open file and on clipboard input. A prefix
+// can rule out binary data, but only the complete text can qualify for purge.
+pub const SNIFF_BYTES: usize = 8192;
+
+pub fn may_be_text(prefix: &[u8]) -> bool {
+    !prefix.contains(&0)
+        && !std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some())
+        && infer::get(prefix).is_none_or(is_text_format)
+}
+
+pub fn is_text_format(kind: infer::Type) -> bool {
+    kind.matcher_type() == infer::MatcherType::Text
+        || matches!(kind.extension(), "pem" | "ps" | "rtf")
+}
+
+pub fn sensitive_text(bytes: &[u8]) -> Option<&str> {
+    if !may_be_text(&bytes[..bytes.len().min(SNIFF_BYTES)]) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.contains('\0') && !is_length_summary(text) && is_sensitive(text)).then_some(text)
+}
+
+pub fn length_summary(bytes: u64, characters: Option<u64>) -> String {
+    match characters {
+        Some(count) => format!("{REDACTED_PREVIEW} ({bytes} bytes, {count} characters)"),
+        None => format!("{REDACTED_PREVIEW} ({bytes} bytes)"),
+    }
+}
+
+pub fn count_marked(reader: &mut impl Read) -> io::Result<Option<String>> {
+    let mut buffer = [0; 8192];
+    let mut pending = 0;
+    let mut bytes = 0u64;
+    let mut characters = Some(0u64);
+    loop {
+        let read = match reader.read(&mut buffer[pending..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Never print reader diagnostics or treat an input error as an output broken pipe.
+            Err(_) => return Err(io::Error::other("failed to read marked clipboard input")),
+        };
+        bytes = bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::other("marked clipboard byte count overflow"))?;
+        let Some(count) = &mut characters else {
+            continue;
+        };
+        let end = pending + read;
+        let valid = match std::str::from_utf8(&buffer[..end]) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..e.valid_up_to()]).expect("validated UTF-8 prefix")
+            }
+            Err(_) => {
+                characters = None;
+                pending = 0;
+                continue;
+            }
+        };
+        // Each scalar consumes at least one of the bytes already counted.
+        *count += valid.chars().count() as u64;
+        let valid_end = valid.len();
+        pending = end - valid_end;
+        // Carry at most three bytes of an unfinished scalar into the next read.
+        buffer.copy_within(valid_end..end, 0);
+    }
+    if pending != 0 {
+        characters = None;
+    }
+    Ok((bytes != 0).then(|| length_summary(bytes, characters)))
+}
+
+pub fn is_length_summary(text: &str) -> bool {
+    fn count(field: &str) -> Option<u64> {
+        if field.starts_with('0') || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    }
+    let Some(fields) = text
+        .strip_prefix(REDACTED_PREVIEW)
+        .and_then(|rest| rest.strip_prefix(" ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    if let Some(bytes) = fields.strip_suffix(" bytes") {
+        return count(bytes).is_some();
+    }
+    let Some((bytes, chars)) = fields
+        .strip_suffix(" characters")
+        .and_then(|rest| rest.split_once(" bytes, "))
+    else {
+        return false;
+    };
+    matches!((count(bytes), count(chars)), (Some(b), Some(c)) if c <= b && b <= c.saturating_mul(4))
+}
 
 /// Whether the entire entry's preview should be hidden.
 ///
@@ -13,8 +114,18 @@ pub const POLICY_VERSION: u32 = 1;
 /// strings use heuristics: hashes/identifiers can be false positives, while weak
 /// passwords and natural-language passphrases can be missed.
 pub fn is_sensitive(text: &str) -> bool {
+    classify(text, false)
+}
+
+// Old caches may end in the middle of an AWS identifier. Once hidden, the
+// cached placeholder remains protected independently of future policy changes.
+pub fn is_sensitive_cache(text: &str) -> bool {
+    text == REDACTED_PREVIEW || classify(text, true)
+}
+
+fn classify(text: &str, legacy: bool) -> bool {
     let bytes = text.as_bytes();
-    if has_credential_marker(bytes) {
+    if has_credential_marker(bytes, legacy) {
         return true;
     }
 
@@ -30,7 +141,8 @@ pub fn is_sensitive(text: &str) -> bool {
         while end < bytes.len() && bytes[end].is_ascii_graphic() {
             end += 1;
         }
-        if looks_opaque(trim_token(&bytes[start..end])) {
+        let token = trim_token(&bytes[start..end]);
+        if (legacy || !is_titlecase_word(token)) && looks_opaque(token) {
             return true;
         }
         start = end;
@@ -38,11 +150,47 @@ pub fn is_sensitive(text: &str) -> bool {
     false
 }
 
-fn has_credential_marker(bytes: &[u8]) -> bool {
+fn has_credential_marker(bytes: &[u8], legacy: bool) -> bool {
+    let mut authority_start = None;
+    let mut in_query = false;
+    let mut auth_path = false;
     for (index, &byte) in bytes.iter().enumerate() {
         let rest = &bytes[index..];
-        if byte == b':' && rest.starts_with(b"://") && url_has_credentials(&rest[3..]) {
-            return true;
+        if byte.is_ascii_whitespace() || matches!(byte, b'\'' | b'"' | b'<' | b'>') {
+            authority_start = None;
+            in_query = false;
+        } else if byte == b':' && rest.starts_with(b"://") {
+            if url_has_credentials(&rest[3..]) {
+                return true;
+            }
+            authority_start = Some(index + 3);
+            in_query = false;
+        } else if byte.eq_ignore_ascii_case(&b'w') && starts_ignore_case(rest, b"www.") {
+            authority_start = Some(index);
+            in_query = false;
+        } else if let Some(start) = authority_start {
+            if matches!(byte, b'?' | b'#') || (in_query && byte == b'&') {
+                if !in_query {
+                    auth_path = bytes[start..index]
+                        .split(|&b| b == b'/')
+                        .skip(1)
+                        .any(|segment| {
+                            [
+                                b"callback".as_slice(),
+                                b"oauth",
+                                b"oauth2",
+                                b"authorize",
+                                b"signin-oidc",
+                            ]
+                            .iter()
+                            .any(|name| segment.eq_ignore_ascii_case(name))
+                        });
+                }
+                in_query = true;
+                if is_credential_parameter(&rest[1..], auth_path) {
+                    return true;
+                }
+            }
         }
         if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
             let camel_boundary = byte.is_ascii_uppercase()
@@ -59,7 +207,8 @@ fn has_credential_marker(bytes: &[u8]) -> bool {
                     || rest.starts_with(b"sk_test_")
             }
             b'g' => [
-                b"ghp_".as_slice(),
+                b"glpat-".as_slice(),
+                b"ghp_",
                 b"gho_",
                 b"ghu_",
                 b"ghs_",
@@ -69,9 +218,26 @@ fn has_credential_marker(bytes: &[u8]) -> bool {
             .iter()
             .any(|prefix| rest.starts_with(prefix)),
             b'A' => {
-                rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") || rest.starts_with(b"AIza")
+                rest.starts_with(b"AKIA")
+                    || rest.starts_with(b"AIza")
+                    || rest.strip_prefix(b"ASIA").is_some_and(|suffix| {
+                        legacy
+                            || suffix.get(..16).is_some_and(|id| {
+                                id.iter()
+                                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                                    && !suffix.get(16).is_some_and(u8::is_ascii_alphanumeric)
+                            })
+                    })
             }
-            b'x' => rest.starts_with(b"xoxb-") || rest.starts_with(b"xoxp-"),
+            b'x' => [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxs-"]
+                .iter()
+                .any(|p| rest.starts_with(*p)),
+            b'r' => rest.starts_with(b"rk_live_") || rest.starts_with(b"rk_test_"),
+            b'w' => rest.starts_with(b"whsec_"),
+            b'y' => rest.starts_with(b"ya29."),
+            b'n' => has_alphanumeric_body(rest, b"npm_", 36),
+            b'h' => has_alphanumeric_body(rest, b"hf_", 30),
+            b'p' => has_token_body(rest, b"pypi-Ag", 16),
             b'e' => rest.starts_with(b"eyJ"),
             _ => false,
         };
@@ -105,6 +271,7 @@ fn has_credential_marker(bytes: &[u8]) -> bool {
                     base64_contains_colon(token)
                 } else {
                     token.len() >= 4
+                        && (legacy || !is_titlecase_word(token))
                         && (token.iter().any(|byte| !byte.is_ascii_lowercase())
                             || token.len() >= 16)
                 } {
@@ -141,6 +308,64 @@ fn has_credential_marker(bytes: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn is_titlecase_word(token: &[u8]) -> bool {
+    token.first().is_some_and(u8::is_ascii_uppercase)
+        && token[1..].iter().all(u8::is_ascii_lowercase)
+}
+
+fn has_token_body(bytes: &[u8], prefix: &[u8], minimum: usize) -> bool {
+    bytes
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.get(..minimum))
+        .is_some_and(|body| {
+            body.iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        })
+}
+
+fn has_alphanumeric_body(bytes: &[u8], prefix: &[u8], minimum: usize) -> bool {
+    bytes
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.get(..minimum))
+        .is_some_and(|body| body.iter().all(u8::is_ascii_alphanumeric))
+}
+
+fn is_credential_parameter(field: &[u8], auth_path: bool) -> bool {
+    // These names are also used for country codes and dictionary lookups.
+    for name in [b"key=".as_slice(), b"code="] {
+        if starts_ignore_case(field, name) {
+            let value = field[name.len()..]
+                .split(|&b| {
+                    !b.is_ascii_graphic() || matches!(b, b'&' | b'#' | b'\'' | b'"' | b'<' | b'>')
+                })
+                .next()
+                .unwrap_or_default();
+            return auth_path || looks_opaque(value);
+        }
+    }
+    const NAMES: &[&[u8]] = &[
+        b"sig=",
+        b"signature=",
+        b"auth=",
+        b"authkey=",
+        b"jwt=",
+        b"credential=",
+        b"x-amz-credential=",
+        b"x-amz-signature=",
+        b"x-amz-security-token=",
+        b"x-goog-signature=",
+        b"x-goog-credential=",
+        b"awsaccesskeyid=",
+        b"oauth_token=",
+        b"sessionid=",
+        b"session=",
+        b"session_id=",
+        b"session_key=",
+        b"session_token=",
+    ];
+    NAMES.iter().any(|name| starts_ignore_case(field, name))
 }
 
 fn labels_for_initial(byte: u8) -> &'static [&'static str] {
@@ -223,6 +448,29 @@ fn unicode_whitespace_len(bytes: &[u8]) -> usize {
 }
 
 fn url_has_credentials(authority: &[u8]) -> bool {
+    for host in [b"discord.com".as_slice(), b"discordapp.com"] {
+        if starts_ignore_case(authority, host) {
+            if let Some(path) = authority[host.len()..].strip_prefix(b"/api/webhooks/") {
+                let digits = path.iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 && has_token_body(&path[digits..], b"/", 8) {
+                    return true;
+                }
+            }
+        }
+    }
+    let host = b"hooks.slack.com";
+    if starts_ignore_case(authority, host) {
+        if let Some(path) = authority[host.len()..].strip_prefix(b"/services/") {
+            let mut parts = path.splitn(3, |&b| b == b'/');
+            if matches!((parts.next(), parts.next(), parts.next()), (Some(team), Some(app), Some(key))
+                if team.starts_with(b"T") && team.iter().all(u8::is_ascii_alphanumeric)
+                && app.starts_with(b"B") && app.iter().all(u8::is_ascii_alphanumeric)
+                && has_token_body(key, b"", 8))
+            {
+                return true;
+            }
+        }
+    }
     for &byte in authority {
         match byte {
             b'/' | b'?' | b'#' | b'\'' | b'"' => break,
@@ -403,6 +651,21 @@ mod tests {
             "https://exampletoken@example.com/repo",
             "https://example.com/?access_token=example",
             "https://example.com/?api_key=",
+            "https://files.example.invalid/report?download=1&X-Amz-Signature=demo",
+            "https://files.example.invalid/report?sig=demo",
+            "www.example.invalid/report?view=table&session=demo",
+            "https://example.invalid/callback?code=demo",
+            "https://example.invalid/#sessionid=demo",
+            "https://hooks.slack.com/services/TEXAMPLE/BEXAMPLE/syntheticvalue",
+            "https://discord.com/api/webhooks/123456789/syntheticvalue",
+            "glpat-synthetic",
+            "rk_test_synthetic",
+            "xoxr-synthetic",
+            "whsec_synthetic",
+            "ya29.synthetic",
+            "npm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "hf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "pypi-Agaaaaaaaaaaaaaaaa",
             "Please keep sk-proj-example out of the picker.",
             "A note\npassword = example\nwith more ordinary text.",
             "普通中文🔑sk-proj-example结束",
@@ -437,6 +700,18 @@ mod tests {
             "This is an ordinary sentence about password managers.",
             "Basic knowledge is useful.",
             "Bearer bonds are financial instruments.",
+            "Bearer Bonds",
+            "Pneumonoultramicroscopicsilicovolcanoconiosis",
+            "Travel through ASIA and the ASIAN continent",
+            "https://example.invalid/ASIA?region=ASIA&signature_style=short",
+            "https://example.invalid/help?sort=key&monkey=banana",
+            "https://example.invalid/countries?code=DE",
+            "https://example.invalid/dictionary?key=apple",
+            "https://discord.com/api/webhooks/help",
+            "https://example.invalid/docs/pypi-guide",
+            "https://example.invalid/docs/pypi-package-documentation",
+            "https://example.invalid/docs/npm_config_package_lock_only_for_local_testing",
+            "npm_config_registry",
             "这是一段普通中文，包含数字 123。",
             "密码管理器很好用。",
             "你好👋，明天再见。",
@@ -460,6 +735,106 @@ mod tests {
         ] {
             assert!(!is_sensitive(text));
         }
+    }
+
+    #[test]
+    fn full_text_detection_includes_text_formats_and_skips_binary_containers() {
+        use super::sensitive_text;
+        for text in [
+            "-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----",
+            "#!/bin/sh\npassword=synthetic",
+            "<html><body>password=synthetic</body></html>",
+        ] {
+            assert_eq!(sensitive_text(text.as_bytes()), Some(text));
+        }
+        assert!(sensitive_text(b"%PDF-1.4\n% password=synthetic\n%%EOF").is_none());
+    }
+
+    #[test]
+    fn summaries_accept_only_canonical_nonempty_counts() {
+        use super::is_length_summary;
+        assert!(is_length_summary("[sensitive content] (42 bytes)"));
+        assert!(is_length_summary(
+            "[sensitive content] (42 bytes, 37 characters)"
+        ));
+        for fields in [
+            "0 bytes",
+            "01 bytes",
+            "+1 bytes",
+            "３ bytes",
+            "1 bytes) extra",
+            "18446744073709551616 bytes",
+            "42 bytes, 37 characters) password=demo",
+            "+42 bytes, 37 characters",
+            "042 bytes, 37 characters",
+            "42 bytes, 037 characters",
+            "42 bytes, ３７ characters",
+            "42 bytes, 43 characters",
+            "5 bytes, 1 characters",
+            "0 bytes, 0 characters",
+            "18446744073709551616 bytes, 37 characters",
+        ] {
+            assert!(!is_length_summary(&format!(
+                "[sensitive content] ({fields})"
+            )));
+        }
+    }
+
+    #[test]
+    fn marked_counts_survive_split_scalars_interruptions_and_invalid_utf8() {
+        use super::count_marked;
+        use std::io::{self, Read};
+
+        // Interrupt every one-byte read, including the read at EOF.
+        struct Bytewise<'a> {
+            remaining: &'a [u8],
+            interrupt: bool,
+            fail_at_eof: bool,
+        }
+        impl Read for Bytewise<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match self.remaining.split_first() {
+                    Some((&byte, rest)) => {
+                        buf[0] = byte;
+                        self.remaining = rest;
+                        Ok(1)
+                    }
+                    None if self.fail_at_eof => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "synthetic payload",
+                    )),
+                    None => Ok(0),
+                }
+            }
+        }
+        let inputs = [
+            ("\0é文🙂e\u{301}\n".as_bytes(), "14 bytes, 7 characters"),
+            (b" \t\n".as_slice(), "3 bytes, 3 characters"),
+            (b"\xf0\x9f\x99", "3 bytes"),
+            (b"\xe0\x80\x80rest", "7 bytes"),
+            (b"\xed\xa0\x80", "3 bytes"),
+        ];
+        for (payload, expected) in inputs {
+            let mut reader = Bytewise {
+                remaining: payload,
+                interrupt: false,
+                fail_at_eof: false,
+            };
+            assert_eq!(
+                count_marked(&mut reader).unwrap().unwrap(),
+                format!("[sensitive content] ({expected})")
+            );
+            reader.remaining = payload;
+            reader.fail_at_eof = true;
+            let error = count_marked(&mut reader).unwrap_err();
+            assert_ne!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(!error.to_string().contains("synthetic payload"));
+        }
+        assert!(count_marked(&mut b"".as_slice()).unwrap().is_none());
     }
 
     #[test]

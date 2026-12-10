@@ -17,6 +17,14 @@ pub enum ThumbMode {
     None,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SensitiveStorage {
+    #[default]
+    Redact,
+    LengthOnly,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
@@ -30,11 +38,59 @@ pub struct Config {
     #[serde(default = "default_generate_thumb")]
     pub generate_thumb: ThumbMode,
     #[serde(default)]
+    pub sensitive_storage: SensitiveStorage,
+    #[serde(default)]
     pub sync_writes: bool,
     #[serde(default = "default_rebuild_db_on_corrupt")]
     pub rebuild_db_on_corrupt: bool,
     #[serde(default = "default_rebuild_on_access_failure")]
     pub rebuild_on_access_failure: bool,
+    #[serde(default)]
+    pub panel: PanelConfig,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    pub width: i32,
+    pub height: i32,
+    pub prompt: String,
+    pub insensitive: bool,
+    pub thumbnail_size: i32,
+    pub show_images: bool,
+    pub css: String,
+    pub stylesheet: Option<PathBuf>,
+    pub location: PanelLocation,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelLocation {
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            width: 760,
+            height: 440,
+            prompt: "Search clipboard history".into(),
+            insensitive: true,
+            thumbnail_size: 32,
+            show_images: true,
+            css: String::new(),
+            stylesheet: None,
+            location: PanelLocation::Center,
+        }
+    }
 }
 
 impl Config {
@@ -175,9 +231,11 @@ pub fn default_config() -> io::Result<Config> {
         max_items: default_max_items(),
         preview_width: default_preview_width(),
         generate_thumb: default_generate_thumb(),
+        sensitive_storage: SensitiveStorage::default(),
         sync_writes: false,
         rebuild_db_on_corrupt: default_rebuild_db_on_corrupt(),
         rebuild_on_access_failure: default_rebuild_on_access_failure(),
+        panel: PanelConfig::default(),
     })
 }
 
@@ -300,6 +358,7 @@ mod tests {
         assert_eq!(config.db_dir_path, Path::new("/tmp/cliprust-legacy"));
         assert_eq!(config.max_items, 17);
         assert_eq!(config.generate_thumb, ThumbMode::Rofi);
+        assert_eq!(config.sensitive_storage, SensitiveStorage::Redact);
         assert_eq!(config.max_dedupe_depth, default_max_dedupe_depth());
         assert_eq!(config.preview_width, default_preview_width());
         assert!(!config.sync_writes);
