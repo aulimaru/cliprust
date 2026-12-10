@@ -57,7 +57,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     Store,
-    List,
+    List {
+        /// Match a case-insensitive substring of the stored preview before display truncation.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+    },
     Decode,
     Delete,
     Clear,
@@ -80,7 +84,7 @@ fn main() -> std::process::ExitCode {
 
 enum PreparedCommand {
     Store(Vec<u8>),
-    List,
+    List(Option<String>),
     Decode(usize),
     Delete(usize),
     Clear,
@@ -91,7 +95,7 @@ enum PreparedCommand {
 
 enum Output {
     None,
-    List,
+    List(Option<String>),
     Entry(std::fs::File),
     Line(Option<String>),
     Debug,
@@ -162,7 +166,7 @@ fn run(args: Cli) -> io::Result<bool> {
             .map_err(|error| with_context(error, "failed to store entry"))
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
-        PreparedCommand::List => Ok(Output::List),
+        PreparedCommand::List(query) => Ok(Output::List(query)),
         PreparedCommand::Decode(index) => clipboard_hist
             .open_entry(index, &config)
             .map(Output::Entry)
@@ -254,7 +258,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
                 _ => unreachable!(),
             }
         }
-        Commands::List => Ok(PreparedCommand::List),
+        Commands::List { query } => Ok(PreparedCommand::List(query)),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
@@ -271,11 +275,11 @@ fn write_output(
 ) -> io::Result<bool> {
     match output {
         Output::None => {}
-        Output::List => {
+        Output::List(query) => {
             if let Some(header) = header {
                 writeln!(writer, "{header}")?;
             }
-            history.list_entries(config, writer)?;
+            history.list_entries(config, query.as_deref(), writer)?;
         }
         Output::Entry(mut file) => {
             io::copy(&mut file, writer)?;
