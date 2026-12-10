@@ -122,7 +122,9 @@ rebuild_on_access_failure = false
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
   `false`; other filesystem errors remain errors.
 - `rebuild_on_access_failure`: Rebuild metadata when store or decode detects a
-  missing content file. Defaults to `false`; a failed decode still reports failure.
+  missing content file. During store, only surviving content files count toward
+  `max_items` when recovery runs. A failed decode still reports failure. Defaults
+  to `false`.
 
 Command-line options override the corresponding configuration value for the
 current invocation. For example:

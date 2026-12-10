@@ -944,6 +944,26 @@ mod tests {
     }
 
     #[test]
+    fn store_recovers_missing_content_before_evicting_at_capacity() {
+        let mut test = TestHistory::new();
+        test.config.max_items = 3;
+        test.config.rebuild_on_access_failure = true;
+        let mut history = ClipboardHistory::new();
+        for content in [b"A", b"B", b"C"] {
+            crate::store_entry(&mut history, content, &test.config).unwrap();
+        }
+        let path = &test.config.db_dir_path;
+        fs::remove_file(path.join("3")).unwrap();
+        crate::store_entry(&mut history, b"D", &test.config).unwrap();
+
+        let stored = ClipboardHistory::from_file(path).unwrap();
+        assert_eq!(stored.history, [1, 2, 4]);
+        for (index, expected) in [("1", b"A"), ("2", b"B"), ("4", b"D")] {
+            assert_eq!(fs::read(path.join(index)).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn interrupted_content_is_not_overwritten_by_the_next_store() {
         let test = TestHistory::new();
         let mut history = ClipboardHistory::new();

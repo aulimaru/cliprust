@@ -155,18 +155,20 @@ fn run(args: Cli) -> io::Result<bool> {
     if !matches!(command, PreparedCommand::Decode(_)) && clipboard_hist.refresh_preview_cache() {
         save_history(&mut clipboard_hist, &config)?;
     }
-    let recover_failed_decode = matches!(command, PreparedCommand::Decode(_));
     let output = match command {
-        PreparedCommand::Store(input) => clipboard_hist
-            .add_entry(&input, &config)
-            .map_err(|error| with_context(error, "failed to store entry"))
-            .and_then(|()| save_history(&mut clipboard_hist, &config))
-            .map(|()| Output::None),
+        PreparedCommand::Store(input) => {
+            store_entry(&mut clipboard_hist, &input, &config)?;
+            Ok(Output::None)
+        }
         PreparedCommand::List => Ok(Output::List),
-        PreparedCommand::Decode(index) => clipboard_hist
-            .open_entry(index, &config)
-            .map(Output::Entry)
-            .map_err(|error| with_context(error, "failed to decode entry")),
+        PreparedCommand::Decode(index) => {
+            let file = clipboard_hist.open_entry(index, &config);
+            if clipboard_hist.needs_rebuild && config.rebuild_on_access_failure {
+                rebuild_after_access_failure(&mut clipboard_hist, &config)?;
+            }
+            file.map(Output::Entry)
+                .map_err(|error| with_context(error, "failed to decode entry"))
+        }
         PreparedCommand::Delete(index) => clipboard_hist
             .delete_entry(index, &config)
             .map_err(|error| with_context(error, "failed to delete entry"))
@@ -181,20 +183,6 @@ fn run(args: Cli) -> io::Result<bool> {
         PreparedCommand::SecondLast => Ok(Output::Line(clipboard_hist.second_last(&config))),
         PreparedCommand::Debug => Ok(Output::Debug),
     };
-
-    // Recovery must finish while the lock is held. A failed decode can recover
-    // missing files, but a failed write must not reimport partially deleted data.
-    if clipboard_hist.needs_rebuild
-        && config.rebuild_on_access_failure
-        && (output.is_ok() || recover_failed_decode)
-    {
-        eprintln!("Warning: missing files detected during operation. Rebuilding database...");
-        let mut rebuilt = history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, &config)
-            .map_err(|error| with_context(error, "failed to rebuild history"))?;
-        rebuilt
-            .save(&config)
-            .map_err(|error| with_context(error, "failed to save rebuilt history"))?;
-    }
 
     // Closing the sole handle releases flock before any potentially slow output.
     drop(lock_file);
@@ -330,6 +318,35 @@ fn save_history(
     history
         .save(config)
         .map_err(|error| with_context(error, "failed to save history"))
+}
+
+fn store_entry(
+    history: &mut history::ClipboardHistory,
+    input: &[u8],
+    config: &config::Config,
+) -> io::Result<()> {
+    history
+        .add_entry(input, config)
+        .map_err(|error| with_context(error, "failed to store entry"))?;
+    if history.needs_rebuild && config.rebuild_on_access_failure {
+        // The new content or duplicate promotion is already on disk. Rebuild
+        // before save can unlink entries selected using the stale count.
+        rebuild_after_access_failure(history, config)
+    } else {
+        save_history(history, config)
+    }
+}
+
+fn rebuild_after_access_failure(
+    history: &mut history::ClipboardHistory,
+    config: &config::Config,
+) -> io::Result<()> {
+    eprintln!("Warning: missing files detected during operation. Rebuilding database...");
+    *history = history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, config)
+        .map_err(|error| with_context(error, "failed to rebuild history"))?;
+    history
+        .save(config)
+        .map_err(|error| with_context(error, "failed to save rebuilt history"))
 }
 
 fn load_history(
