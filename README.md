@@ -86,6 +86,9 @@ known entry directly:
 printf '42\n' | cliprust decode | wl-copy
 ```
 
+`cliprust count` prints only the number of history entries as a decimal integer
+followed by a newline. An empty history prints `0`.
+
 Run `cliprust --help` for all commands and options.
 
 ## Configuration
@@ -159,9 +162,9 @@ readable in its history file and through `decode`. New files use Unix permission
 running as the same user.
 
 Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+than `decode` and `count`. This does not change the original content files. If
+returning to an older cliprust binary, use its `--rebuild-db` option to
+reconstruct compatible metadata.
 
 ## Persistence and recovery
 
