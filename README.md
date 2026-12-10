@@ -79,8 +79,13 @@ cliprust clear
 Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
 content files and numbered thumbnails left by interrupted operations.
 
-`cliprust last` and `cliprust second-last` show the most recent entries. To copy a
-known entry directly:
+`cliprust nth N` prints the entry ID and preview at position `N` in newest-first
+order. `nth 1` is equivalent to `last`, and `nth 2` to `second-last`.
+`N` must be a positive integer. If history has fewer than `N` entries, the
+command prints no entry and exits with failure. An optional header, as in
+`cliprust --header Recent nth 3`, prints first even when the entry is missing.
+
+To copy a known entry by ID:
 
 ```sh
 printf '42\n' | cliprust decode | wl-copy
@@ -148,7 +153,7 @@ identified from raw stdin alone.
 Recognizable keys, tokens, credential assignments, private keys, and password-like
 or encoded opaque content are displayed as `[sensitive content]`. The entry
 remains selectable, and `decode` retrieves the original bytes. This protection
-also applies to `last`, `second-last`, and picker thumbnails. `debug` prints
+also applies to `last`, `second-last`, `nth`, and picker thumbnails. `debug` prints
 configuration, indices, and counts without clipboard previews.
 
 Detection is heuristic: some identifiers or hashes may be hidden, while weak

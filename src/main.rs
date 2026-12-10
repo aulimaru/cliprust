@@ -5,6 +5,7 @@ use clap::Parser;
 use clap::Subcommand;
 use config::ThumbMode;
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -63,6 +64,10 @@ enum Commands {
     Clear,
     Last,
     SecondLast,
+    /// Show the Nth most recent entry (1 is the newest).
+    Nth {
+        n: NonZeroUsize,
+    },
     Debug,
 }
 
@@ -86,6 +91,7 @@ enum PreparedCommand {
     Clear,
     Last,
     SecondLast,
+    Nth(NonZeroUsize),
     Debug,
 }
 
@@ -179,6 +185,7 @@ fn run(args: Cli) -> io::Result<bool> {
             .map(|()| Output::None),
         PreparedCommand::Last => Ok(Output::Line(clipboard_hist.last(&config))),
         PreparedCommand::SecondLast => Ok(Output::Line(clipboard_hist.second_last(&config))),
+        PreparedCommand::Nth(n) => Ok(Output::Line(clipboard_hist.nth(n.get(), &config))),
         PreparedCommand::Debug => Ok(Output::Debug),
     };
 
@@ -258,6 +265,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
+        Commands::Nth { n } => Ok(PreparedCommand::Nth(n)),
         Commands::Debug => Ok(PreparedCommand::Debug),
     }
 }
