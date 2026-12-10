@@ -8,61 +8,69 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "cliprust",
-    version = "0.1.0",
-    about = "A command line tool to manage clipboard history written in rust"
-)]
+#[command(name = "cliprust", version, about = "Manage Wayland clipboard history")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
 
+    /// Use this TOML configuration file.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    #[arg(short, long, value_name = "FILE")]
+    /// Use this directory for clipboard history.
+    #[arg(short, long, value_name = "DIR")]
     db_path: Option<PathBuf>,
 
+    /// Check this many recent entries for duplicates (0 disables deduplication).
     #[arg(short = 'm', long)]
     max_dedupe_depth: Option<usize>,
 
+    /// Keep at most this many history entries (must be greater than zero).
     #[arg(short = 'i', long)]
     max_items: Option<usize>,
 
+    /// Limit text previews to this many characters.
     #[arg(short = 'p', long)]
     max_preview_width: Option<usize>,
 
+    /// Choose how to display image thumbnails in history previews.
     #[arg(short = 'g', long)]
     generate_thumb: Option<ThumbMode>,
 
+    /// Print this line before the output of list, last, or second-last.
     #[arg(short = 't', long)]
     header: Option<String>,
 
-    #[arg(
-        long,
-        help = "Synchronize history files and directories to disk before returning (adds latency)"
-    )]
+    /// Sync changed history files and directories to disk before returning (adds latency).
+    #[arg(long)]
     sync_writes: bool,
 
-    #[arg(short = 'r', long, help = "Rebuild database from disk files")]
+    /// Rebuild history metadata from stored entries before running the command.
+    #[arg(short = 'r', long)]
     rebuild_db: bool,
 
-    #[arg(
-        long,
-        help = "Rebuild db when a referenced file is missing during access"
-    )]
+    /// Rebuild history metadata if store or decode detects a missing content file.
+    #[arg(long)]
     rebuild_on_access_failure: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Store clipboard data read from stdin.
     Store,
+    /// List entry indices and previews, newest first.
     List,
+    /// Read an index or list selection from stdin and write the original bytes to stdout.
     Decode,
+    /// Delete the entry identified by an index or list selection on stdin.
     Delete,
+    /// Clear history, including orphaned content files and thumbnails.
     Clear,
+    /// Show the index and preview of the newest entry.
     Last,
+    /// Show the index and preview of the second-newest entry.
     SecondLast,
+    /// Show the active configuration, history indices, and entry counts.
     Debug,
 }
 
