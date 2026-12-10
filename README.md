@@ -50,6 +50,11 @@ Select a previous entry with Wofi and copy its original content:
 cliprust list | wofi -d | cliprust decode | wl-copy
 ```
 
+`cliprust list` shows all entries, newest first. Use `cliprust list --limit N`
+to show at most the newest N entries. With `--limit 0`, only the optional
+`--header` is printed. For example, `cliprust --header Recent list --limit 5`
+prints `Recent` followed by up to five entries.
+
 To show image thumbnails with Wofi or Rofi:
 
 ```sh
