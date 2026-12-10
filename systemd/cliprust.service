@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch the Wayland clipboard for cliprust
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Environment="PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=wl-paste --watch cliprust store
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

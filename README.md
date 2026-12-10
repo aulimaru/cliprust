@@ -38,7 +38,9 @@ Start one watcher per Wayland session:
 wl-paste --watch cliprust store
 ```
 
-For example, add this to a Hyprland configuration:
+For automatic startup, use the [systemd user service](docs/systemd.md) or add
+the same command to your compositor's startup configuration. Choose one method
+so that only one watcher runs. For example, in Hyprland:
 
 ```text
 exec-once = wl-paste --watch cliprust store
@@ -189,3 +191,7 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+## Documentation
+
+- [Run the watcher as a systemd user service](docs/systemd.md)
