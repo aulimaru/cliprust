@@ -265,9 +265,40 @@ impl Preview {
     }
 
     fn from_bytes(bytes: &[u8], index: usize, config: &Config) -> Self {
-        let kind = infer::get(bytes);
+        Self::from_sample(bytes, bytes.len() as u64, infer::get(bytes), index, config)
+    }
+
+    fn from_reader(
+        mut reader: impl Read,
+        size: u64,
+        index: usize,
+        config: &Config,
+    ) -> io::Result<Self> {
+        // Match infer 0.16's file probe. This covers its fixed offsets as well
+        // as the 2000 bytes used for text classification.
+        const SNIFF_BYTES: u64 = 8192;
+        let mut bytes = vec![0; size.min(SNIFF_BYTES) as usize];
+        reader.read_exact(&mut bytes)?;
+        let kind = infer::get(&bytes);
+        if size > SNIFF_BYTES
+            && (kind.is_some_and(|k| k.matcher_type() == infer::MatcherType::Image)
+                || mime_may_need_more(&bytes, size))
+        {
+            reader.read_to_end(&mut bytes)?;
+            return Ok(Self::from_bytes(&bytes, index, config));
+        }
+        Ok(Self::from_sample(&bytes, size, kind, index, config))
+    }
+
+    fn from_sample(
+        bytes: &[u8],
+        size: u64,
+        kind: Option<infer::Type>,
+        index: usize,
+        config: &Config,
+    ) -> Self {
         let preview = match kind {
-            Some(kind) => format!("{} {}", kind.mime_type(), size_to_string(bytes.len())),
+            Some(kind) => format!("{} {}", kind.mime_type(), size_to_string(size)),
             None => {
                 // At most four bytes per Unicode character are needed for the
                 // 500-character cache. Avoid copying a whole large binary blob
@@ -277,7 +308,7 @@ impl Preview {
                     Ok(text) => Some(text),
                     // A bounded prefix may end in the middle of a valid UTF-8
                     // character. Only discard that incomplete trailing part.
-                    Err(error) if error.error_len().is_none() && prefix.len() < bytes.len() => {
+                    Err(error) if error.error_len().is_none() && (prefix.len() as u64) < size => {
                         std::str::from_utf8(&prefix[..error.valid_up_to()]).ok()
                     }
                     Err(_) => None,
@@ -294,7 +325,7 @@ impl Preview {
                             sanitize_preview(text[..end].trim())
                         }
                     }
-                    None => format!("application/octet-stream {}", size_to_string(bytes.len())),
+                    None => format!("application/octet-stream {}", size_to_string(size)),
                 }
             }
         };
@@ -664,12 +695,13 @@ impl ClipboardHistory {
                 });
                 continue;
             }
-            let bytes = fs::read(file_path)?;
+            let file = File::open(file_path)?;
+            let size = file.metadata()?.len();
             // Reconstruct metadata only. Rewriting content would reset mtimes,
             // change recovery order and double the I/O during rebuild.
             let entry = Entry {
                 file: index,
-                preview: Preview::from_bytes(&bytes, index, config),
+                preview: Preview::from_reader(file, size, index, config)?,
             };
             result.history.push(index);
             result.bytes_map.insert(index, entry);
@@ -832,7 +864,41 @@ fn sanitize_preview(text: &str) -> String {
     result
 }
 
-fn size_to_string(size: usize) -> String {
+// Called with a full sniff buffer. These infer 0.16 matchers can consult
+// content beyond any fixed offset. Recheck them when upgrading infer.
+fn mime_may_need_more(prefix: &[u8], size: u64) -> bool {
+    // OLE directory sectors, OOXML ZIP entries and skippable Zstd frames.
+    if infer::archive::is_msi(prefix)
+        || (prefix.starts_with(b"PK\x03\x04")
+            && [
+                b"[Content_Types].xml".as_slice(),
+                b"_rels/.rels",
+                b"docProps",
+            ]
+            .iter()
+            .any(|name| prefix[30..].starts_with(name)))
+        || matches!(prefix, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
+    {
+        return true;
+    }
+    // HEIF and AVIF require the complete, variable-length ftyp box.
+    if &prefix[4..8] == b"ftyp" {
+        let box_len = u64::from(u32::from_be_bytes(prefix[..4].try_into().unwrap()));
+        if box_len > prefix.len() as u64 && box_len <= size {
+            return true;
+        }
+    }
+    // HTML and XML can start after whitespace, and XML also skips BOMs.
+    let mut text = prefix.trim_ascii_start();
+    while let [0xef, 0xbb, 0xbf, rest @ ..] | [0xfe, 0xff, rest @ ..] | [0xff, 0xfe, rest @ ..] =
+        text
+    {
+        text = rest;
+    }
+    text.len() < b"<!DOCTYPE HTML>".len()
+}
+
+fn size_to_string(size: u64) -> String {
     if size < 1024 {
         format!("{} B", size)
     } else if size < 1024 * 1024 {
@@ -1461,8 +1527,15 @@ mod tests {
     fn thumbnails_use_png_and_picker_formats_remain_valid() {
         let mut test = TestHistory::new();
         let mut history = ClipboardHistory::new();
-        history.add_entry(&png(), &test.config).unwrap();
+        let mut bmp = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(600, 200)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        history.add_entry(bmp.get_ref(), &test.config).unwrap();
         let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
+        fs::remove_file(&thumbnail).unwrap();
+        history =
+            ClipboardHistory::rebuild_from_dir(&test.config.db_dir_path, &test.config).unwrap();
         assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (256, 85));
         test.config.generate_thumb = ThumbMode::Rofi;
         assert!(history.last(&test.config).unwrap().contains("\0icon\x1f"));
@@ -1545,14 +1618,41 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_utf8_character_at_the_preview_boundary_is_not_binary() {
-        let mut test = TestHistory::new();
-        test.config.preview_width = 600;
-        let text = "a".repeat(499) + &"🙂".repeat(1000);
-        let preview = Preview::from_bytes(text.as_bytes(), 1, &test.config);
+    fn rebuild_reads_only_a_prefix_for_large_text_and_binary_previews() {
+        let test = TestHistory::new();
+        // Byte 2000 splits an emoji. The cache still ends at character 500.
+        let text = "a".repeat(499) + &"🙂".repeat(500);
+        for (header, expected) in [
+            (text.as_bytes(), format!("{}🙂", "a".repeat(499))),
+            (
+                b"\xffprivate".as_slice(),
+                "application/octet-stream 1.5 MiB".into(),
+            ),
+            (b"%PDF".as_slice(), "application/pdf 1.5 MiB".into()),
+        ] {
+            let mut bytes = header.to_vec();
+            bytes.resize(1536 * 1024, b' ');
+            let size = bytes.len() as u64;
+            let mut reader = Cursor::new(bytes);
+            let preview = Preview::from_reader(&mut reader, size, 1, &test.config).unwrap();
+            assert_eq!(preview.text(), expected);
+            assert!(reader.position() <= 8192);
+        }
+    }
+
+    #[test]
+    fn rebuild_recognizes_a_zstd_frame_after_a_large_skippable_frame() {
+        let test = TestHistory::new();
+        let mut bytes = vec![0x50, 0x2a, 0x4d, 0x18];
+        bytes.extend_from_slice(&16384_u32.to_le_bytes());
+        bytes.resize(8 + 16384, 0);
+        bytes.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        fs::write(test.config.db_dir_path.join("1"), bytes).unwrap();
+        let history =
+            ClipboardHistory::rebuild_from_dir(&test.config.db_dir_path, &test.config).unwrap();
         assert_eq!(
-            preview.to_preview(1, &test.config),
-            format!("1\t{}🙂", "a".repeat(499))
+            history.bytes_map[&1].preview.text(),
+            "application/zstd 16.0 KiB"
         );
     }
 
