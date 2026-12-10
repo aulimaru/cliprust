@@ -61,6 +61,8 @@ enum Commands {
     Decode,
     Delete,
     Clear,
+    /// Re-create missing thumbnails already referenced by the history index
+    RepairThumbnails,
     Last,
     SecondLast,
     Debug,
@@ -84,6 +86,7 @@ enum PreparedCommand {
     Decode(usize),
     Delete(usize),
     Clear,
+    RepairThumbnails,
     Last,
     SecondLast,
     Debug,
@@ -98,6 +101,12 @@ enum Output {
 }
 
 fn run(args: Cli) -> io::Result<bool> {
+    if matches!(args.cmd, Commands::RepairThumbnails) && args.rebuild_db {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "repair-thumbnails cannot be combined with --rebuild-db",
+        ));
+    }
     // wl-paste --watch binds this state to the offered clipboard contents,
     // including x-kde-passwordManagerHint. Skip before reading sensitive stdin
     // or creating/loading any configuration or history files.
@@ -147,12 +156,22 @@ fn run(args: Cli) -> io::Result<bool> {
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|error| with_context(error, "failed to acquire database lock"))?;
 
-    let mut clipboard_hist = load_history(&config, args.rebuild_db)
-        .map_err(|error| with_context(error, "failed to load history"))?;
+    // Repair needs the recorded filenames. Rebuilding can reorder or prune entries.
+    let mut clipboard_hist = if matches!(command, PreparedCommand::RepairThumbnails) {
+        history::ClipboardHistory::from_file(&config.db_dir_path)
+            .map_err(|error| with_context(error, "thumbnail repair requires a readable index"))?
+    } else {
+        load_history(&config, args.rebuild_db)
+            .map_err(|error| with_context(error, "failed to load history"))?
+    };
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
     // Content files are never read or changed by this metadata-only migration.
-    if !matches!(command, PreparedCommand::Decode(_)) && clipboard_hist.refresh_preview_cache() {
+    if !matches!(
+        command,
+        PreparedCommand::Decode(_) | PreparedCommand::RepairThumbnails
+    ) && clipboard_hist.refresh_preview_cache()
+    {
         save_history(&mut clipboard_hist, &config)?;
     }
     let recover_failed_decode = matches!(command, PreparedCommand::Decode(_));
@@ -180,6 +199,9 @@ fn run(args: Cli) -> io::Result<bool> {
         PreparedCommand::Last => Ok(Output::Line(clipboard_hist.last(&config))),
         PreparedCommand::SecondLast => Ok(Output::Line(clipboard_hist.second_last(&config))),
         PreparedCommand::Debug => Ok(Output::Debug),
+        PreparedCommand::RepairThumbnails => clipboard_hist
+            .repair_thumbnails(&config)
+            .map(|()| Output::None),
     };
 
     // Recovery must finish while the lock is held. A failed decode can recover
@@ -256,6 +278,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
         }
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
+        Commands::RepairThumbnails => Ok(PreparedCommand::RepairThumbnails),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),

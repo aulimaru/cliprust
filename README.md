@@ -159,9 +159,9 @@ readable in its history file and through `decode`. New files use Unix permission
 running as the same user.
 
 Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+than `decode` and `repair-thumbnails`. This does not change the original content
+files. If returning to an older cliprust binary, use its `--rebuild-db` option
+to reconstruct compatible metadata.
 
 ## Persistence and recovery
 
@@ -178,8 +178,8 @@ A later invocation with `--sync-writes` does not flush all earlier asynchronous
 stores. Read-only commands do not synchronize history except when committing a
 required preview metadata upgrade.
 
-Missing metadata is rebuilt automatically from numeric content files. To rebuild
-damaged metadata explicitly:
+Except during thumbnail repair, missing metadata is rebuilt automatically from
+numeric content files. To rebuild damaged metadata explicitly:
 
 ```sh
 cliprust --rebuild-db list
@@ -189,3 +189,7 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+## Documentation
+
+- [Repair missing picker thumbnails](docs/thumbnail-repair.md) with `cliprust repair-thumbnails`.
