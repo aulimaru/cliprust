@@ -124,11 +124,11 @@ rebuild_on_access_failure = false
 - `rebuild_on_access_failure`: Rebuild metadata when store or decode detects a
   missing content file. Defaults to `false`; a failed decode still reports failure.
 
-Command-line options override the corresponding configuration value for the
-current invocation. For example:
+Global options can appear before or after the subcommand. Options that override
+configuration values apply to the current invocation.
 
 ```sh
-cliprust --max-items 1000 --max-preview-width 80 list
+cliprust --max-items 1000 list --max-preview-width 80
 cliprust --generate-thumb wofi list
 cliprust --db-path ~/clipboard-history list
 ```
