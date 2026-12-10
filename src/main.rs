@@ -58,12 +58,28 @@ struct Cli {
 enum Commands {
     Store,
     List,
-    Decode,
-    Delete,
+    Decode(EntrySelection),
+    Delete(EntrySelection),
     Clear,
     Last,
     SecondLast,
     Debug,
+}
+
+#[derive(clap::Args, Debug)]
+struct EntrySelection {
+    /// Numeric history ID. If omitted, read the ID or picker selection from stdin.
+    #[arg(value_parser = |id: &str| parse_index(id.as_bytes()))]
+    id: Option<usize>,
+}
+
+impl EntrySelection {
+    fn index(self, reader: &mut impl Read) -> io::Result<usize> {
+        match self.id {
+            Some(id) => Ok(id),
+            None => get_index(&read_input(reader)?),
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -242,24 +258,23 @@ fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
 
 fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
-            let mut input = Vec::new();
-            reader
-                .read_to_end(&mut input)
-                .map_err(|error| with_context(error, "failed to read standard input"))?;
-            match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
-                Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
-                _ => unreachable!(),
-            }
-        }
+        Commands::Store => read_input(reader).map(PreparedCommand::Store),
+        Commands::Decode(selection) => selection.index(reader).map(PreparedCommand::Decode),
+        Commands::Delete(selection) => selection.index(reader).map(PreparedCommand::Delete),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),
     }
+}
+
+fn read_input(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut input = Vec::new();
+    reader
+        .read_to_end(&mut input)
+        .map_err(|error| with_context(error, "failed to read standard input"))?;
+    Ok(input)
 }
 
 fn write_output(
@@ -298,17 +313,21 @@ fn write_output(
 }
 
 fn get_index(input: &[u8]) -> io::Result<usize> {
+    let token = input
+        .split(u8::is_ascii_whitespace)
+        .find(|token| !token.is_empty())
+        .unwrap_or_default();
+    parse_index(token)
+}
+
+fn parse_index(token: &[u8]) -> io::Result<usize> {
     let invalid_index = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a numeric history index",
         )
     };
-    let token = input
-        .split(u8::is_ascii_whitespace)
-        .find(|token| !token.is_empty())
-        .ok_or_else(invalid_index)?;
-    if !token.iter().all(u8::is_ascii_digit) {
+    if token.is_empty() || !token.iter().all(u8::is_ascii_digit) {
         return Err(invalid_index());
     }
     token.iter().try_fold(0usize, |index, digit| {
@@ -366,13 +385,30 @@ fn load_history(
 
 #[cfg(test)]
 mod tests {
-    use super::get_index;
+    use super::{get_index, read_command, Cli, PreparedCommand};
+    use clap::Parser;
     use std::io;
 
     #[test]
-    fn index_ignores_binary_preview() {
-        assert_eq!(get_index(b"  \t42\t\xff\x00\xfe\n").unwrap(), 42);
-        assert_eq!(get_index(b"0007\nsecond selection").unwrap(), 7);
+    fn decode_and_delete_read_stdin_only_when_id_is_omitted() {
+        for command in ["decode", "delete"] {
+            let mut stdin = io::Cursor::new(b"  \t0042\t\xff\x00\xfe\n7\tsecond selection\n");
+            let direct = Cli::try_parse_from(["cliprust", command, "0007"]).unwrap();
+            let selected = read_command(direct.cmd, &mut stdin).unwrap();
+            assert!(matches!(
+                (command, selected),
+                ("decode", PreparedCommand::Decode(7)) | ("delete", PreparedCommand::Delete(7))
+            ));
+            assert_eq!(stdin.position(), 0);
+            assert!(Cli::try_parse_from(["cliprust", command, "7 preview"]).is_err());
+
+            let piped = Cli::try_parse_from(["cliprust", command]).unwrap();
+            let selected = read_command(piped.cmd, &mut stdin).unwrap();
+            assert!(matches!(
+                (command, selected),
+                ("decode", PreparedCommand::Decode(42)) | ("delete", PreparedCommand::Delete(42))
+            ));
+        }
     }
 
     #[test]

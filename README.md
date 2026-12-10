@@ -79,11 +79,13 @@ cliprust clear
 Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
 content files and numbered thumbnails left by interrupted operations.
 
-`cliprust last` and `cliprust second-last` show the most recent entries. To copy a
-known entry directly:
+`cliprust last` and `cliprust second-last` show the most recent entries.
+Pass a numeric history ID to `decode` or `delete` to skip reading stdin.
+With no argument, both commands read an ID or a picker selection from stdin.
 
 ```sh
-printf '42\n' | cliprust decode | wl-copy
+cliprust decode 42 | wl-copy
+cliprust delete 42
 ```
 
 Run `cliprust --help` for all commands and options.
