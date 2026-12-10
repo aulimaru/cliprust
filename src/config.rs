@@ -25,6 +25,7 @@ pub struct Config {
     pub max_dedupe_depth: usize,
     #[serde(default = "default_max_items")]
     pub max_items: usize,
+    pub max_entry_bytes: Option<u64>,
     #[serde(default = "default_preview_width")]
     pub preview_width: usize,
     #[serde(default = "default_generate_thumb")]
@@ -173,6 +174,7 @@ pub fn default_config() -> io::Result<Config> {
         db_dir_path: default_db_dir_path()?,
         max_dedupe_depth: default_max_dedupe_depth(),
         max_items: default_max_items(),
+        max_entry_bytes: None,
         preview_width: default_preview_width(),
         generate_thumb: default_generate_thumb(),
         sync_writes: false,
@@ -299,6 +301,7 @@ mod tests {
         let config = Config::from_file(&path).unwrap();
         assert_eq!(config.db_dir_path, Path::new("/tmp/cliprust-legacy"));
         assert_eq!(config.max_items, 17);
+        assert_eq!(config.max_entry_bytes, None);
         assert_eq!(config.generate_thumb, ThumbMode::Rofi);
         assert_eq!(config.max_dedupe_depth, default_max_dedupe_depth());
         assert_eq!(config.preview_width, default_preview_width());
