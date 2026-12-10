@@ -189,3 +189,14 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+## Documentation
+
+View the [cliprust(1) manual](docs/cliprust.1) from a checkout with
+`man -l docs/cliprust.1`. To install and read it locally:
+
+```sh
+mandir="$HOME/.local/share/man"
+install -Dm644 docs/cliprust.1 "$mandir/man1/cliprust.1"
+man -M "$mandir" 1 cliprust
+```
