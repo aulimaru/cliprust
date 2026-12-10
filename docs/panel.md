@@ -88,5 +88,12 @@ checks the current index and opens the selected regular file under the lock.
 If the entry disappeared or the file changed, the command reports an error.
 The lock is released before handing the opened file to `wl-copy`.
 
+When the cached preview is redacted and the file holds the original, the panel
+sends the exact stored bytes to `wl-copy --sensitive`. This advertises the
+Wayland password manager hint (`x-kde-passwordManagerHint`). If `wl-copy`
+rejects the option, the panel reports an error and does not retry without the
+hint. Length-only entries copy just the stored summary, and ordinary entries
+copy their stored contents. Both use `wl-copy` without arguments.
+
 A missing index gives an empty panel. To recover existing content files or
 repair corrupt metadata, run `cliprust --rebuild-db list` separately.

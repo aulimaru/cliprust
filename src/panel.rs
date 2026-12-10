@@ -173,7 +173,12 @@ pub fn run(
         writeln!(io::stdout().lock(), "{}", row.id)?;
         return Ok(true);
     }
-    let status = Command::new("wl-copy")
+    let mut copy = Command::new("wl-copy");
+    let sensitive = row.privacy == Some("redacted");
+    if sensitive {
+        copy.arg("--sensitive");
+    }
+    let status = copy
         .stdin(file)
         // The background Wayland selection owner outlives the picker. Do not
         // let it keep a caller's captured stdout or stderr pipe open.
@@ -182,6 +187,11 @@ pub fn run(
         .status()
         .map_err(|e| with_context(e, "cannot start wl-copy; install wl-clipboard"))?;
     if !status.success() {
+        if sensitive {
+            return Err(io::Error::other(format!(
+                "wl-copy --sensitive exited with {status}. Check that your wl-copy supports --sensitive"
+            )));
+        }
         return Err(io::Error::other(format!("wl-copy exited with {status}")));
     }
     Ok(true)
