@@ -159,11 +159,22 @@ readable in its history file and through `decode`. New files use Unix permission
 running as the same user.
 
 Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+than `decode` and `check`. This does not change the original content files. If
+returning to an older cliprust binary, use its `--rebuild-db` option to
+reconstruct compatible metadata.
 
 ## Persistence and recovery
+
+`cliprust check` validates metadata and compares indexed IDs with regular
+numeric content files under a shared database lock. It prints `Database OK`
+and exits 0 on success. Missing or corrupt metadata, missing indexed files,
+orphan content files, and I/O errors are reported on stderr with exit status 1.
+The check reports IDs without displaying previews or reading content files.
+It skips rebuilds and preview upgrades even when rebuild options are enabled.
+
+An absent or empty database directory reports missing metadata and stays
+uninitialized. Missing configuration uses in-memory defaults. If metadata exists
+without its `.cliprust.lock` file, the check reports the missing lock and exits.
 
 Metadata uses atomic replacement. Filesystem synchronization is disabled by
 default, so power loss or an operating-system crash can lose or reorder recent
@@ -178,8 +189,8 @@ A later invocation with `--sync-writes` does not flush all earlier asynchronous
 stores. Read-only commands do not synchronize history except when committing a
 required preview metadata upgrade.
 
-Missing metadata is rebuilt automatically from numeric content files. To rebuild
-damaged metadata explicitly:
+Commands other than `check` rebuild missing metadata automatically from numeric
+content files. To rebuild damaged metadata explicitly:
 
 ```sh
 cliprust --rebuild-db list

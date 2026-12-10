@@ -2,7 +2,7 @@ use crate::config::{Config, ThumbMode};
 use crate::sensitive::{is_sensitive, POLICY_VERSION, REDACTED_PREVIEW};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path};
@@ -687,6 +687,50 @@ impl ClipboardHistory {
     }
 }
 
+/// Compare the validated index with the directory while the caller holds the lock.
+pub fn check(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path.join("db")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(error.kind(), "missing database metadata")
+        } else {
+            crate::with_context(error, "failed to inspect database metadata")
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(invalid_data("database metadata is not a regular file"));
+    }
+    let history = ClipboardHistory::from_file(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            invalid_data("corrupt or incompatible database metadata")
+        } else {
+            crate::with_context(error, "failed to read database metadata")
+        }
+    })?;
+
+    let mut missing: BTreeSet<_> = history.history.into_iter().collect();
+    let mut orphans = BTreeSet::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if let Some(index) = entry.file_name().to_str().and_then(content_index) {
+            if entry.file_type()?.is_file() && !missing.remove(&index) {
+                orphans.insert(index);
+            }
+        }
+    }
+    let mut issues = Vec::new();
+    if !missing.is_empty() {
+        issues.push(format!("missing indexed content: {missing:?}"));
+    }
+    if !orphans.is_empty() {
+        issues.push(format!("orphan content files: {orphans:?}"));
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid_data(issues.join("\n")))
+    }
+}
+
 fn content_index(name: &str) -> Option<usize> {
     let index: usize = name.parse().ok()?;
     (index > 0 && index.to_string() == name).then_some(index)
@@ -1350,6 +1394,61 @@ mod tests {
         encoded.push(0);
         fs::write(test.config.db_dir_path.join("db"), encoded).unwrap();
         assert!(ClipboardHistory::from_file(&test.config.db_dir_path).is_err());
+    }
+
+    #[test]
+    fn check_reports_inconsistencies_without_repairing_history() {
+        use clap::Parser;
+
+        let test = TestHistory::new();
+        let path = &test.config.db_dir_path;
+        let config_path = test.directory.join("config.toml");
+        let check = || {
+            let mut args = crate::Cli::parse_from(["cliprust", "--rebuild-db", "check"]);
+            args.config = Some(config_path.clone());
+            args.db_path = Some(path.clone());
+            crate::run(args)
+        };
+
+        fs::remove_dir(path).unwrap();
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists());
+        fs::create_dir(path).unwrap();
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+
+        let mut history = ClipboardHistory::new();
+        history.add_entry(b"private preview", &test.config).unwrap();
+        history.bytes_map.get_mut(&1).unwrap().preview = Preview::Text("private preview".into());
+        history.save(&test.config).unwrap();
+        let db = path.join("db");
+        let legacy = fs::read(&db).unwrap();
+        let lock = path.join(crate::LOCK_NAME);
+        assert!(check()
+            .unwrap_err()
+            .to_string()
+            .contains("missing database lock"));
+        assert!(!lock.exists());
+        File::create(&lock).unwrap();
+        assert!(check().unwrap());
+        assert_eq!(fs::read(&db).unwrap(), legacy);
+
+        fs::rename(path.join("1"), path.join("9")).unwrap();
+        fs::write(path.join("01"), b"unrelated").unwrap();
+        let error = check().unwrap_err().to_string();
+        assert!(error.contains("missing indexed content: {1}"));
+        assert!(error.contains("orphan content files: {9}"));
+        assert!(!error.contains("private preview"));
+        assert_eq!(fs::read(&db).unwrap(), legacy);
+        assert_eq!(fs::read(path.join("9")).unwrap(), b"private preview");
+
+        fs::write(&db, b"corrupt").unwrap();
+        assert!(check().unwrap_err().to_string().contains("corrupt"));
+        assert_eq!(fs::read(&db).unwrap(), b"corrupt");
+        fs::remove_file(&db).unwrap();
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!db.exists());
+        assert!(!config_path.exists());
     }
 
     #[test]

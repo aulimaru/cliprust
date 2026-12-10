@@ -5,7 +5,7 @@ use clap::Parser;
 use clap::Subcommand;
 use config::ThumbMode;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -64,6 +64,8 @@ enum Commands {
     Last,
     SecondLast,
     Debug,
+    /// Check metadata and content file indices without repairing history.
+    Check,
 }
 
 fn main() -> std::process::ExitCode {
@@ -110,9 +112,13 @@ fn run(args: Cli) -> io::Result<bool> {
         Some(path) => path.clone(),
         None => config::default_config_path()?,
     };
-    let mut config = load_config(&config_path)?;
+    let mut config = load_config(&config_path, !matches!(args.cmd, Commands::Check))?;
     config.cli_override(&args)?;
     config.validate()?;
+
+    if matches!(args.cmd, Commands::Check) {
+        return check_database(&config.db_dir_path);
+    }
 
     // A pipeline's producer may also need the database lock. Consume all input
     // before taking it so commands such as `list | delete` cannot deadlock.
@@ -133,7 +139,7 @@ fn run(args: Cli) -> io::Result<bool> {
     directory
         .create(&config.db_dir_path)
         .map_err(|error| with_context(error, "failed to create database directory"))?;
-    let lock_path = config.db_dir_path.join(".cliprust.lock");
+    let lock_path = config.db_dir_path.join(LOCK_NAME);
     let mut lock_options = std::fs::OpenOptions::new();
     lock_options.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -218,11 +224,52 @@ fn run(args: Cli) -> io::Result<bool> {
     Ok(succeeded)
 }
 
-fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
+const LOCK_NAME: &str = ".cliprust.lock";
+
+fn check_database(path: &Path) -> io::Result<bool> {
+    let lock_path = path.join(LOCK_NAME);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = match options.open(&lock_path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(match std::fs::symlink_metadata(path.join("db")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    with_context(error, "missing database metadata")
+                }
+                Err(error) => with_context(error, "failed to inspect database metadata"),
+                Ok(_) => with_context(error, "missing database lock"),
+            });
+        }
+        Err(error) => return Err(with_context(error, "failed to open database lock")),
+    };
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "database lock is not a regular file",
+        ));
+    }
+    fs2::FileExt::lock_shared(&lock)
+        .map_err(|error| with_context(error, "failed to acquire database lock"))?;
+    history::check(path)?;
+    drop(lock);
+    writeln!(io::stdout().lock(), "Database OK")?;
+    Ok(true)
+}
+
+fn load_config(path: &Path, create_if_missing: bool) -> io::Result<config::Config> {
     match config::Config::from_file(path) {
         Ok(config) => Ok(config),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let config = config::default_config()?;
+            if !create_if_missing {
+                return Ok(config);
+            }
             match config.to_file(path) {
                 Ok(()) => Ok(config),
                 // Another process may have initialized the config meanwhile.
@@ -254,6 +301,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
                 _ => unreachable!(),
             }
         }
+        Commands::Check => unreachable!("check is handled before acquiring the writer lock"),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
