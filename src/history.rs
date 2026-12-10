@@ -446,6 +446,10 @@ impl ClipboardHistory {
         }
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.history.len()
+    }
+
     pub fn list_entries(&self, config: &Config, output: &mut impl Write) -> io::Result<()> {
         for index in self.history.iter().rev() {
             if let Some(entry) = self.bytes_map.get(index) {

@@ -58,6 +58,8 @@ struct Cli {
 enum Commands {
     Store,
     List,
+    /// Print the number of entries in clipboard history.
+    Count,
     Decode,
     Delete,
     Clear,
@@ -81,6 +83,7 @@ fn main() -> std::process::ExitCode {
 enum PreparedCommand {
     Store(Vec<u8>),
     List,
+    Count,
     Decode(usize),
     Delete(usize),
     Clear,
@@ -92,6 +95,7 @@ enum PreparedCommand {
 enum Output {
     None,
     List,
+    Count,
     Entry(std::fs::File),
     Line(Option<String>),
     Debug,
@@ -152,7 +156,9 @@ fn run(args: Cli) -> io::Result<bool> {
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
     // Content files are never read or changed by this metadata-only migration.
-    if !matches!(command, PreparedCommand::Decode(_)) && clipboard_hist.refresh_preview_cache() {
+    if !matches!(command, PreparedCommand::Decode(_) | PreparedCommand::Count)
+        && clipboard_hist.refresh_preview_cache()
+    {
         save_history(&mut clipboard_hist, &config)?;
     }
     let recover_failed_decode = matches!(command, PreparedCommand::Decode(_));
@@ -163,6 +169,7 @@ fn run(args: Cli) -> io::Result<bool> {
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
         PreparedCommand::List => Ok(Output::List),
+        PreparedCommand::Count => Ok(Output::Count),
         PreparedCommand::Decode(index) => clipboard_hist
             .open_entry(index, &config)
             .map(Output::Entry)
@@ -255,6 +262,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
             }
         }
         Commands::List => Ok(PreparedCommand::List),
+        Commands::Count => Ok(PreparedCommand::Count),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
@@ -277,6 +285,7 @@ fn write_output(
             }
             history.list_entries(config, writer)?;
         }
+        Output::Count => writeln!(writer, "{}", history.entry_count())?,
         Output::Entry(mut file) => {
             io::copy(&mut file, writer)?;
         }
