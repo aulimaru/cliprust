@@ -148,8 +148,11 @@ identified from raw stdin alone.
 Recognizable keys, tokens, credential assignments, private keys, and password-like
 or encoded opaque content are displayed as `[sensitive content]`. The entry
 remains selectable, and `decode` retrieves the original bytes. This protection
-also applies to `last`, `second-last`, and picker thumbnails. `debug` prints
-configuration, indices, and counts without clipboard previews.
+also applies to `last`, `second-last`, and picker thumbnails. `cliprust debug`
+prints configuration, indices, and counts without clipboard previews. Its
+`config_path` line shows the absolute path selected for that invocation, with
+control characters escaped. To check a watcher's configuration, run
+`cliprust --config <FILE> debug` with the same file the watcher uses.
 
 Detection is heuristic: some identifiers or hashes may be hidden, while weak
 passwords, natural-language passphrases, unfamiliar formats, and secrets in
