@@ -1,0 +1,102 @@
+.TH CLIPRUST 1 "2026-12-10" "cliprust" "User Commands"
+.SH NAME
+cliprust \- store and retrieve Wayland clipboard history
+.SH SYNOPSIS
+.B cliprust
+.RI [ options ]
+.I command
+.SH DESCRIPTION
+Use cliprust with a clipboard watcher such as
+.BR wl-paste (1).
+Each entry has a numeric index and retains its original bytes.
+Commands write results to standard output and diagnostics to standard error.
+.SH COMMANDS
+.TP
+.B store
+Read one entry from standard input up to EOF. Write no output.
+If CLIPBOARD_STATE=sensitive, skip the event before reading input.
+.TP
+.B list
+Print one row per entry, newest first. Each row starts with the decimal index,
+a tab, and a preview. Recognized secrets appear as [sensitive content].
+.TP
+.BR last ", " second\-last
+Print the newest or second newest row in the same format as list.
+.TP
+.B decode
+Read an index or a list row from standard input. Use the first
+whitespace-delimited token as the index. Write the original bytes unchanged,
+including for entries with redacted previews.
+.TP
+.B delete
+Read a selection as for decode. Remove that entry and its thumbnail silently.
+.TP
+.B clear
+Silently remove all entries, including orphaned numeric files and numbered
+thumbnails. Use a dedicated history directory.
+.TP
+.B debug
+Print the configuration, history indices and counts without previews.
+.SH OPTIONS
+Place options before the command. Settings override the configuration for
+this invocation.
+.TP
+.BI "\-c, \-\-config " FILE
+Read configuration from FILE.
+.TP
+.BI "\-d, \-\-db\-path " DIR
+Use DIR for history.
+.TP
+.BI "\-m, \-\-max\-dedupe\-depth " N
+Check the N newest entries for identical content and move a match to the
+front. The default is 100. Zero disables deduplication.
+.TP
+.BI "\-i, \-\-max\-items " N
+Keep at most N entries on store or rebuild. N must be positive (default 750).
+.TP
+.BI "\-p, \-\-max\-preview\-width " N
+Limit preview text to N characters (default 100). Redaction labels stay whole.
+.TP
+.BI "\-g, \-\-generate\-thumb " MODE
+Format cached thumbnails for wofi or rofi on output. The default, none,
+prints text previews. Store can cache thumbnails in all three modes.
+.TP
+.BI "\-t, \-\-header " TEXT
+Print TEXT before the rows from list, last or second\-last.
+.TP
+.B \-\-sync\-writes
+Synchronize affected files and directories to disk before returning.
+.TP
+.BR \-r ", " \-\-rebuild\-db
+Rebuild metadata from numbered content files before running the command.
+.TP
+.B \-\-rebuild\-on\-access\-failure
+Rebuild metadata if store or decode detects a missing content file.
+A failed decode still exits with an error.
+.SH EXIT STATUS
+0 on success, including an empty list, a skipped sensitive event or a broken
+output pipe. 1 on operational errors, empty or ASCII-whitespace-only store
+input, or when last or second\-last has no matching row.
+Invalid command-line syntax exits with status 2.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/cliprust/config.toml
+Configuration, created with defaults if missing. The fallback on Linux is
+.IR ~/.config/cliprust/config.toml .
+.TP
+.I $XDG_DATA_HOME/cliprust/
+History directory, defaulting to \fI~/.local/share/cliprust/\fR on Linux.
+Numbered files hold unencrypted original bytes, \fIdb\fR holds metadata,
+\fIthumbs/\fR holds thumbnails, and \fI.cliprust.lock\fR coordinates access.
+.SH EXAMPLES
+Watch the clipboard and synchronize each write to disk.
+.PP
+.nf
+wl\-paste \-\-watch cliprust \-\-sync\-writes store
+.fi
+.PP
+Select a row with Wofi, then save its original bytes.
+.PP
+.nf
+cliprust \-p 60 list | wofi \-d | cliprust decode > entry.bin
+.fi
