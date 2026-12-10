@@ -76,8 +76,12 @@ cliprust list | wofi -d | cliprust delete
 cliprust clear
 ```
 
-Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
-content files and numbered thumbnails left by interrupted operations.
+Use a directory dedicated to cliprust. Along with orphaned numeric content files
+and numbered thumbnails, `clear` removes regular files named exactly
+`.cliprust-<pid>-<counter>.tmp` from the database directory and its `thumbs`
+subdirectory under the database lock. Cliprust reserves these names for temporary
+writes. The PID is positive, the counter starts at zero, and both use decimal
+digits without leading zeros.
 
 `cliprust last` and `cliprust second-last` show the most recent entries. To copy a
 known entry directly:

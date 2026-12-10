@@ -503,7 +503,11 @@ impl ClipboardHistory {
         let mut orphaned = Vec::new();
         for entry in fs::read_dir(&config.db_dir_path)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() && entry.file_name() == "thumbs" {
+                remove_write_temps(&entry.path(), config.sync_writes)?;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             if let Some(index) = entry.file_name().to_str().and_then(content_index) {
@@ -516,6 +520,7 @@ impl ClipboardHistory {
             }
         }
         let thumbnails = numbered_thumbnails(&config.db_dir_path)?;
+        remove_write_temps(&config.db_dir_path, config.sync_writes)?;
         self.pending_deletions.extend(orphaned);
         self.pending_thumbnails
             .extend(thumbnails.into_iter().map(|(_, file)| file));
@@ -692,6 +697,40 @@ fn content_index(name: &str) -> Option<usize> {
     (index > 0 && index.to_string() == name).then_some(index)
 }
 
+fn temporary_filename(pid: u32, counter: u64) -> String {
+    format!(".cliprust-{pid}-{counter}.tmp")
+}
+
+fn is_write_temp_name(name: &str) -> bool {
+    let numbers = name
+        .strip_prefix(".cliprust-")
+        .and_then(|s| s.strip_suffix(".tmp"));
+    let Some((pid, counter)) = numbers.and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    let (Ok(pid), Ok(counter)) = (pid.parse(), counter.parse()) else {
+        return false;
+    };
+    pid != 0 && temporary_filename(pid, counter) == name
+}
+
+fn remove_write_temps(dir: &Path, sync_writes: bool) -> io::Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_write_temp_name)
+            && entry.file_type()?.is_file()
+        {
+            remove_if_exists(&entry.path())?;
+            removed = true;
+        }
+    }
+    if removed && sync_writes {
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
 fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
     let thumbnails = match fs::read_dir(path.join("thumbs")) {
         Ok(thumbnails) => thumbnails,
@@ -768,10 +807,9 @@ fn atomic_write(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
     create_private_dir(parent)?;
     let (temporary, mut file) = loop {
-        let temporary = parent.join(format!(
-            ".cliprust-{}-{}.tmp",
+        let temporary = parent.join(temporary_filename(
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -1429,32 +1467,55 @@ mod tests {
     }
 
     #[test]
-    fn clear_also_removes_orphaned_content_and_thumbnails() {
+    fn clear_removes_orphaned_history_files_and_canonical_write_temps() {
         let test = TestHistory::new();
+        let db = &test.config.db_dir_path;
         let mut history = ClipboardHistory::new();
         history.add_entry(b"tracked", &test.config).unwrap();
-        fs::write(test.config.db_dir_path.join("9"), b"orphan").unwrap();
-        fs::write(test.config.db_dir_path.join("notes.txt"), b"unrelated").unwrap();
-        create_private_dir(&test.config.db_dir_path.join("thumbs")).unwrap();
-        fs::write(
-            test.config.db_dir_path.join("thumbs/9.jpg"),
-            b"orphan thumb",
-        )
-        .unwrap();
+        fs::create_dir(db.join("thumbs")).unwrap();
+        let removed = [
+            "9",
+            "thumbs/9.jpg",
+            ".cliprust-123-0.tmp",
+            "thumbs/.cliprust-4294967295-18446744073709551615.tmp",
+        ];
+        let preserved = [
+            "notes.txt",
+            ".cliprust.lock",
+            ".cliprust-config-123-0.tmp",
+            ".cliprust-0-1.tmp",
+            ".cliprust-0123-0.tmp",
+            ".cliprust-4294967296-0.tmp",
+            "thumbs/.cliprust-123-00.tmp",
+            "thumbs/.cliprust-123-+1.tmp",
+            "thumbs/.cliprust-123-18446744073709551616.tmp",
+            "thumbs/.cliprust-123-0.tmp.bak",
+        ];
+        for name in removed.into_iter().chain(preserved) {
+            fs::write(db.join(name), b"fixture").unwrap();
+        }
+        let directory = db.join(".cliprust-123-1.tmp");
+        fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        let link = db.join("thumbs/.cliprust-123-2.tmp");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(db.join("notes.txt"), &link).unwrap();
+
         history.clear(&test.config).unwrap();
         history.save(&test.config).unwrap();
-        assert!(!test.config.db_dir_path.join("9").exists());
-        assert!(!test.config.db_dir_path.join("thumbs/9.jpg").exists());
-        assert_eq!(
-            fs::read(test.config.db_dir_path.join("notes.txt")).unwrap(),
-            b"unrelated"
-        );
-        assert!(
-            ClipboardHistory::rebuild_from_dir(&test.config.db_dir_path, &test.config)
-                .unwrap()
-                .history
-                .is_empty()
-        );
+        for name in removed {
+            assert!(!db.join(name).exists(), "{name}");
+        }
+        for name in preserved {
+            assert_eq!(fs::read(db.join(name)).unwrap(), b"fixture", "{name}");
+        }
+        assert!(directory.is_dir());
+        #[cfg(unix)]
+        assert!(link.is_symlink());
+        assert!(ClipboardHistory::rebuild_from_dir(db, &test.config)
+            .unwrap()
+            .history
+            .is_empty());
     }
 
     #[test]
