@@ -189,3 +189,8 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+Rebuild normally reads only the first 8 KiB of each retained entry. Text previews
+use the first 2,000 bytes, and size labels use the full file size. Rebuild reads
+the rest of a file when MIME detection needs more data or a recognized image
+needs a thumbnail.
