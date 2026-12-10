@@ -44,6 +44,20 @@ For example, add this to a Hyprland configuration:
 exec-once = wl-paste --watch cliprust store
 ```
 
+Use these commands to pause recording without stopping the watcher, check its
+state, and resume recording.
+
+```sh
+cliprust pause
+cliprust status
+cliprust resume
+```
+
+The setting persists per database. `status` prints `paused` or `active`.
+A new database starts active. You can repeat `pause` or `resume` safely.
+Existing entries remain readable while paused. Clearing or rebuilding history
+preserves the recording state.
+
 Select a previous entry with Wofi and copy its original content:
 
 ```sh
@@ -139,6 +153,13 @@ history directory.
 
 ## Privacy
 
+If `store` finds recording paused, it exits successfully before reading stdin.
+A store that already started reading can continue reading. Before saving, it
+checks again under the same database lock used by `pause` and `resume`. A store
+already holding the lock can commit before the pause takes effect. A store
+that reaches the locked check during the pause skips the entry. If recording
+has already resumed by then, it can save the entry.
+
 Clipboard events marked `CLIPBOARD_STATE=sensitive` are skipped before reading
 stdin or creating history files. With a `wl-paste` version that forwards
 `x-kde-passwordManagerHint` as this state, the normal watcher excludes marked
@@ -158,10 +179,9 @@ readable in its history file and through `decode`. New files use Unix permission
 `0600` and new database directories use `0700`; these do not isolate processes
 running as the same user.
 
-Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+Listing history automatically upgrades old preview metadata and preserves the
+original content files. To return to an older cliprust binary, use its
+`--rebuild-db` option to reconstruct compatible metadata.
 
 ## Persistence and recovery
 
