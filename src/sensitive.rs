@@ -1,9 +1,11 @@
 //! Heuristics for identifying credentials in clipboard text.
 
+use std::io::{self, Read};
+
 pub const REDACTED_PREVIEW: &str = "[sensitive content]";
 // Increment whenever detection or preview sanitization rules change. Persisted
 // previews with an older policy must be checked before their cached status is used.
-pub const POLICY_VERSION: u32 = 2;
+pub const POLICY_VERSION: u32 = 3;
 
 // Use the same sniff window on an open file and on clipboard input. A prefix
 // can rule out binary data, but only the complete text can qualify for purge.
@@ -28,12 +30,55 @@ pub fn sensitive_text(bytes: &[u8]) -> Option<&str> {
     (!text.contains('\0') && !is_length_summary(text) && is_sensitive(text)).then_some(text)
 }
 
-pub fn length_summary(text: &str) -> String {
-    format!(
-        "{REDACTED_PREVIEW} ({} bytes, {} characters)",
-        text.len(),
-        text.chars().count()
-    )
+pub fn length_summary(bytes: u64, characters: Option<u64>) -> String {
+    match characters {
+        Some(count) => format!("{REDACTED_PREVIEW} ({bytes} bytes, {count} characters)"),
+        None => format!("{REDACTED_PREVIEW} ({bytes} bytes)"),
+    }
+}
+
+pub fn count_marked(reader: &mut impl Read) -> io::Result<Option<String>> {
+    let mut buffer = [0; 8192];
+    let mut pending = 0;
+    let mut bytes = 0u64;
+    let mut characters = Some(0u64);
+    loop {
+        let read = match reader.read(&mut buffer[pending..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Never print reader diagnostics or treat an input error as an output broken pipe.
+            Err(_) => return Err(io::Error::other("failed to read marked clipboard input")),
+        };
+        bytes = bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::other("marked clipboard byte count overflow"))?;
+        let Some(count) = &mut characters else {
+            continue;
+        };
+        let end = pending + read;
+        let valid = match std::str::from_utf8(&buffer[..end]) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..e.valid_up_to()]).expect("validated UTF-8 prefix")
+            }
+            Err(_) => {
+                characters = None;
+                pending = 0;
+                continue;
+            }
+        };
+        // Each scalar consumes at least one of the bytes already counted.
+        *count += valid.chars().count() as u64;
+        let valid_end = valid.len();
+        pending = end - valid_end;
+        // Carry at most three bytes of an unfinished scalar into the next read.
+        buffer.copy_within(valid_end..end, 0);
+    }
+    if pending != 0 {
+        characters = None;
+    }
+    Ok((bytes != 0).then(|| length_summary(bytes, characters)))
 }
 
 pub fn is_length_summary(text: &str) -> bool {
@@ -43,10 +88,18 @@ pub fn is_length_summary(text: &str) -> bool {
         }
         field.parse().ok()
     }
-    let Some((bytes, chars)) = text
+    let Some(fields) = text
         .strip_prefix(REDACTED_PREVIEW)
         .and_then(|rest| rest.strip_prefix(" ("))
-        .and_then(|rest| rest.strip_suffix(" characters)"))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    if let Some(bytes) = fields.strip_suffix(" bytes") {
+        return count(bytes).is_some();
+    }
+    let Some((bytes, chars)) = fields
+        .strip_suffix(" characters")
         .and_then(|rest| rest.split_once(" bytes, "))
     else {
         return false;
@@ -698,12 +751,19 @@ mod tests {
     }
 
     #[test]
-    fn summaries_accept_only_exact_decimal_counts_for_a_possible_utf8_payload() {
+    fn summaries_accept_only_canonical_nonempty_counts() {
         use super::is_length_summary;
+        assert!(is_length_summary("[sensitive content] (42 bytes)"));
         assert!(is_length_summary(
             "[sensitive content] (42 bytes, 37 characters)"
         ));
         for fields in [
+            "0 bytes",
+            "01 bytes",
+            "+1 bytes",
+            "３ bytes",
+            "1 bytes) extra",
+            "18446744073709551616 bytes",
             "42 bytes, 37 characters) password=demo",
             "+42 bytes, 37 characters",
             "042 bytes, 37 characters",
@@ -718,6 +778,63 @@ mod tests {
                 "[sensitive content] ({fields})"
             )));
         }
+    }
+
+    #[test]
+    fn marked_counts_survive_split_scalars_interruptions_and_invalid_utf8() {
+        use super::count_marked;
+        use std::io::{self, Read};
+
+        // Interrupt every one-byte read, including the read at EOF.
+        struct Bytewise<'a> {
+            remaining: &'a [u8],
+            interrupt: bool,
+            fail_at_eof: bool,
+        }
+        impl Read for Bytewise<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match self.remaining.split_first() {
+                    Some((&byte, rest)) => {
+                        buf[0] = byte;
+                        self.remaining = rest;
+                        Ok(1)
+                    }
+                    None if self.fail_at_eof => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "synthetic payload",
+                    )),
+                    None => Ok(0),
+                }
+            }
+        }
+        let inputs = [
+            ("\0é文🙂e\u{301}\n".as_bytes(), "14 bytes, 7 characters"),
+            (b" \t\n".as_slice(), "3 bytes, 3 characters"),
+            (b"\xf0\x9f\x99", "3 bytes"),
+            (b"\xe0\x80\x80rest", "7 bytes"),
+            (b"\xed\xa0\x80", "3 bytes"),
+        ];
+        for (payload, expected) in inputs {
+            let mut reader = Bytewise {
+                remaining: payload,
+                interrupt: false,
+                fail_at_eof: false,
+            };
+            assert_eq!(
+                count_marked(&mut reader).unwrap().unwrap(),
+                format!("[sensitive content] ({expected})")
+            );
+            reader.remaining = payload;
+            reader.fail_at_eof = true;
+            let error = count_marked(&mut reader).unwrap_err();
+            assert_ne!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(!error.to_string().contains("synthetic payload"));
+        }
+        assert!(count_marked(&mut b"".as_slice()).unwrap().is_none());
     }
 
     #[test]

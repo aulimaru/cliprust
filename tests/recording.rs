@@ -76,13 +76,19 @@ fn controls_preserve_history_and_skip_open_stdin() {
     assert_eq!(db.run(&["status"], b""), b"paused\n");
     assert_eq!(db.run(&["--db-path", "other", "status"], b""), b"active\n");
 
-    let mut store = db
-        .command(&["store"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _open_stdin = store.stdin.take().unwrap();
-    success(finish(store));
+    for (args, state) in [
+        (&["store"][..], "data"),
+        (&["store", "--count-marked"][..], "sensitive"),
+    ] {
+        let mut store = db
+            .command(args)
+            .env("CLIPBOARD_STATE", state)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _open_stdin = store.stdin.take().unwrap();
+        success(finish(store));
+    }
 
     assert_eq!(db.run(&["decode"], b"1"), b"first");
     let list = db.run(&["list"], b"");
