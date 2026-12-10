@@ -4,7 +4,7 @@ use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -721,8 +721,14 @@ fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
     Ok(files)
 }
 
+#[cfg(not(feature = "thumbnails"))]
+fn try_generate_thumb(_bytes: &[u8], _index: usize, _config: &Config) -> Option<String> {
+    None
+}
+
+#[cfg(feature = "thumbnails")]
 fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<String> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
@@ -910,13 +916,7 @@ mod tests {
         }
     }
 
-    fn png() -> Vec<u8> {
-        let mut bytes = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(600, 200)
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        bytes.into_inner()
-    }
+    const PNG: &[u8] = include_bytes!("../tests/fixtures/600x200.png");
 
     #[test]
     fn failed_metadata_write_does_not_delete_previous_content() {
@@ -1153,7 +1153,7 @@ mod tests {
             file: usize,
             preview: LegacyPreview,
         }
-        let test = TestHistory::new();
+        let mut test = TestHistory::new();
         let entries = HashMap::from([
             (
                 1usize,
@@ -1189,6 +1189,19 @@ mod tests {
             .values()
             .all(|entry| entry.preview.has_current_policy()));
         assert!(!loaded.refresh_preview_cache());
+        let thumbnail = test.config.db_dir_path.join("thumbs/2.png");
+        create_private_dir(thumbnail.parent().unwrap()).unwrap();
+        fs::write(&thumbnail, PNG).unwrap();
+        let path = thumbnail.display();
+        for (mode, preview) in [
+            (ThumbMode::Rofi, format!("image/png 100 B\0icon\x1f{path}")),
+            (ThumbMode::Wofi, format!(":img:{path}:text:image/png 100 B")),
+        ] {
+            test.config.generate_thumb = mode;
+            let mut listing = Vec::new();
+            loaded.list_entries(&test.config, &mut listing).unwrap();
+            assert_eq!(listing, format!("2\t{preview}\n1\tlegacy\n").as_bytes());
+        }
     }
 
     #[test]
@@ -1458,19 +1471,30 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_use_png_and_picker_formats_remain_valid() {
+    fn storing_an_image_preserves_bytes_and_uses_the_available_preview() {
         let mut test = TestHistory::new();
-        let mut history = ClipboardHistory::new();
-        history.add_entry(&png(), &test.config).unwrap();
-        let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
-        assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (256, 85));
-        test.config.generate_thumb = ThumbMode::Rofi;
-        assert!(history.last(&test.config).unwrap().contains("\0icon\x1f"));
         test.config.generate_thumb = ThumbMode::Wofi;
-        assert!(history.last(&test.config).unwrap().starts_with("1\t:img:"));
-        history.clear(&test.config).unwrap();
-        history.save(&test.config).unwrap();
-        assert!(!thumbnail.exists());
+        let mut history = ClipboardHistory::new();
+        history.add_entry(PNG, &test.config).unwrap();
+        assert_eq!(fs::read(test.config.db_dir_path.join("1")).unwrap(), PNG);
+        let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
+        let label = format!("image/png {} B", PNG.len());
+        #[cfg(feature = "thumbnails")]
+        {
+            assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (256, 85));
+            assert_eq!(
+                history.last(&test.config).unwrap(),
+                format!("1\t:img:{}:text:{label}", thumbnail.display())
+            );
+            history.clear(&test.config).unwrap();
+            history.save(&test.config).unwrap();
+            assert!(!thumbnail.exists());
+        }
+        #[cfg(not(feature = "thumbnails"))]
+        {
+            assert_eq!(history.last(&test.config).unwrap(), format!("1\t{label}"));
+            assert!(!thumbnail.exists());
+        }
     }
 
     #[test]
@@ -1490,10 +1514,12 @@ mod tests {
     fn rebuild_cleans_numbered_orphan_thumbnails_after_commit() {
         let mut test = TestHistory::new();
         let mut history = ClipboardHistory::new();
-        history.add_entry(&png(), &test.config).unwrap();
+        history.add_entry(b"older entry", &test.config).unwrap();
         history.add_entry(b"newer text", &test.config).unwrap();
         history.save(&test.config).unwrap();
         let thumbnails = test.config.db_dir_path.join("thumbs");
+        create_private_dir(&thumbnails).unwrap();
+        fs::write(thumbnails.join("1.png"), PNG).unwrap();
         fs::write(thumbnails.join("1.jpg"), b"legacy thumbnail").unwrap();
         fs::write(thumbnails.join("99.png"), b"orphan thumbnail").unwrap();
         fs::write(thumbnails.join("notes.txt"), b"unrelated").unwrap();
@@ -1562,9 +1588,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test = TestHistory::new();
         let mut history = ClipboardHistory::new();
-        history.add_entry(&png(), &test.config).unwrap();
+        history.add_entry(PNG, &test.config).unwrap();
         history.save(&test.config).unwrap();
-        for filename in ["1", "db", "thumbs/1.png"] {
+        for filename in [
+            "1",
+            "db",
+            #[cfg(feature = "thumbnails")]
+            "thumbs/1.png",
+        ] {
             assert_eq!(
                 fs::metadata(test.config.db_dir_path.join(filename))
                     .unwrap()
@@ -1576,6 +1607,7 @@ mod tests {
         }
         for path in [
             &test.config.db_dir_path,
+            #[cfg(feature = "thumbnails")]
             &test.config.db_dir_path.join("thumbs"),
         ] {
             assert_eq!(

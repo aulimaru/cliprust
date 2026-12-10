@@ -28,6 +28,18 @@ To install a local checkout:
 cargo install --path .
 ```
 
+The `thumbnails` Cargo feature is enabled by default. To disable thumbnail
+generation and omit the `image` dependency, add `--no-default-features` to
+either install command.
+
+```sh
+cargo install --path . --no-default-features
+```
+
+This build stores and decodes the original image bytes and lists recognized
+images by MIME type and size. Wofi and Rofi can still show thumbnails recorded
+in existing history. Rebuilding history with this build removes cached thumbnails.
+
 The examples below also require `wl-clipboard` and the chosen picker.
 
 ## Get started
@@ -114,7 +126,8 @@ rebuild_on_access_failure = false
   limit takes effect on the next store or rebuild.
 - `preview_width`: Maximum displayed preview characters. Sensitive placeholders
   remain fully visible.
-- `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Recognized images receive PNG
+- `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Selects how thumbnails appear
+  in picker output. With the `thumbnails` feature, recognized images receive PNG
   thumbnails of up to 256 by 256 pixels; failures retain a regular preview and
   the original content.
 - `sync_writes`: Synchronize affected history files and directories before
