@@ -111,7 +111,11 @@ rebuild_on_access_failure = false
 - `max_dedupe_depth`: Number of recent entries checked for identical content;
   `0` disables deduplication. A match is moved to the newest position.
 - `max_items`: Maximum retained entries; must be greater than zero. Reducing the
-  limit takes effect on the next store or rebuild.
+  limit takes effect on the next successful store or rebuild.
+- `max_entry_bytes` sets an inclusive byte limit for new entries (for example,
+  `max_entry_bytes = 1048576` for 1 MiB). Omit it for unlimited size. On the
+  first excess byte, `store` exits with an error and leaves history untouched.
+  A limit of `0` rejects all nonempty input.
 - `preview_width`: Maximum displayed preview characters. Sensitive placeholders
   remain fully visible.
 - `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Recognized images receive PNG
