@@ -7,7 +7,7 @@ as Wofi or Rofi.
 
 ## Features
 
-- Store text, images, and other clipboard data without changing the original bytes.
+- Store text, images, and other clipboard data with byte-exact decoding by default.
 - Select, decode, delete, and recover history entries.
 - Show image thumbnails in Wofi and Rofi.
 - Keep large clipboard entries without duplicating matching recent content.
@@ -44,7 +44,13 @@ For example, add this to a Hyprland configuration:
 exec-once = wl-paste --watch cliprust store
 ```
 
-Select a previous entry with Wofi and copy its original content:
+Open the native clipboard history panel to search and copy a previous entry:
+
+```sh
+cliprust panel
+```
+
+To use Wofi instead:
 
 ```sh
 cliprust list | wofi -d | cliprust decode | wl-copy
@@ -101,6 +107,7 @@ max_dedupe_depth = 100
 max_items = 750
 preview_width = 100
 generate_thumb = "None"
+sensitive_storage = "redact"
 sync_writes = false
 rebuild_db_on_corrupt = false
 rebuild_on_access_failure = false
@@ -119,6 +126,8 @@ rebuild_on_access_failure = false
   the original content.
 - `sync_writes`: Synchronize affected history files and directories before
   returning. Defaults to `false`; see persistence below.
+- `sensitive_storage`: Use `"redact"` to retain original bytes, or `"length-only"`
+  to replace detected sensitive text with its byte and character counts.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
   `false`; other filesystem errors remain errors.
 - `rebuild_on_access_failure`: Rebuild metadata when store or decode detects a
@@ -139,29 +148,12 @@ history directory.
 
 ## Privacy
 
-Clipboard events marked `CLIPBOARD_STATE=sensitive` are skipped before reading
-stdin or creating history files. With a `wl-paste` version that forwards
-`x-kde-passwordManagerHint` as this state, the normal watcher excludes marked
-password-manager content. Producers that do not forward the signal cannot be
-identified from raw stdin alone.
+cliprust skips clipboard events marked `CLIPBOARD_STATE=sensitive` before reading
+stdin. By default it hides detected credentials in previews and retains the
+original bytes for `decode`. History files are unencrypted.
 
-Recognizable keys, tokens, credential assignments, private keys, and password-like
-or encoded opaque content are displayed as `[sensitive content]`. The entry
-remains selectable, and `decode` retrieves the original bytes. This protection
-also applies to `last`, `second-last`, and picker thumbnails. `debug` prints
-configuration, indices, and counts without clipboard previews.
-
-Detection is heuristic: some identifiers or hashes may be hidden, while weak
-passwords, natural-language passphrases, unfamiliar formats, and secrets in
-images may be missed. Stored history is not encrypted. Accepted content remains
-readable in its history file and through `decode`. New files use Unix permissions
-`0600` and new database directories use `0700`; these do not isolate processes
-running as the same user.
-
-Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+For length-only capture, detection limits, and removing previously captured
+secrets with `purge-sensitive --dry-run`, see [Sensitive storage](docs/sensitive-storage.md).
 
 ## Persistence and recovery
 
@@ -178,7 +170,7 @@ A later invocation with `--sync-writes` does not flush all earlier asynchronous
 stores. Read-only commands do not synchronize history except when committing a
 required preview metadata upgrade.
 
-Missing metadata is rebuilt automatically from numeric content files. To rebuild
+Listing history automatically rebuilds missing metadata from numeric content files. To rebuild
 damaged metadata explicitly:
 
 ```sh
@@ -189,3 +181,9 @@ Recovery leaves content files unchanged, orders entries by their modification
 times, and applies the configured capacity. Temporary files, extensions,
 directories, and symlinks are ignored. Permission errors are reported without
 rebuilding.
+
+## Documentation
+
+- [Native GTK panel](docs/panel.md) covers search, keyboard controls, placement and styles.
+- [File previews](docs/file-previews.md) describes audio waveforms, archive and document metadata, and how to refresh old previews.
+- [Sensitive storage](docs/sensitive-storage.md) explains length-only capture and how to review and purge earlier entries.
