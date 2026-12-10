@@ -745,7 +745,39 @@ fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<Str
     Some(file)
 }
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
+const PAUSE_MARKER: &str = ".cliprust.paused";
+
+pub fn is_paused(directory: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(directory.join(PAUSE_MARKER)) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(invalid_data("pause marker is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("failed to check pause marker: {error}"),
+        )),
+    }
+}
+
+/// Called with the database writer lock held.
+pub fn set_paused(config: &Config, paused: bool) -> io::Result<()> {
+    let directory = &config.db_dir_path;
+    if is_paused(directory)? == paused {
+        return Ok(());
+    }
+    let marker = directory.join(PAUSE_MARKER);
+    if paused {
+        atomic_write(&marker, false, config.sync_writes, |_| Ok(()))
+    } else {
+        fs::remove_file(marker)?;
+        if config.sync_writes {
+            sync_directory(directory)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
