@@ -446,8 +446,18 @@ impl ClipboardHistory {
         }
     }
 
-    pub fn list_entries(&self, config: &Config, output: &mut impl Write) -> io::Result<()> {
-        for index in self.history.iter().rev() {
+    pub fn list_entries(
+        &self,
+        config: &Config,
+        limit: Option<usize>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        for index in self
+            .history
+            .iter()
+            .rev()
+            .take(limit.unwrap_or(self.history.len()))
+        {
             if let Some(entry) = self.bytes_map.get(index) {
                 writeln!(output, "{}", entry.preview.to_preview(*index, config))?;
             }
@@ -975,6 +985,32 @@ mod tests {
             fs::read(test.config.db_dir_path.join("1")).unwrap(),
             b"first"
         );
+    }
+
+    #[test]
+    fn list_limit_counts_entries_in_recency_order() {
+        let test = TestHistory::new();
+        let mut history = ClipboardHistory::new();
+        for text in ["first", "second", "third", "first"] {
+            history.add_entry(text.as_bytes(), &test.config).unwrap();
+        }
+
+        for (limit, expected) in [
+            (Some(0), "History\n"),
+            (Some(2), "History\n1\tfirst\n3\tthird\n"),
+            (None, "History\n1\tfirst\n3\tthird\n2\tsecond\n"),
+        ] {
+            let mut output = Vec::new();
+            crate::write_output(
+                crate::Output::List(limit),
+                &history,
+                &test.config,
+                Some("History"),
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
     }
 
     #[test]
