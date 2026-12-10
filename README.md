@@ -116,7 +116,10 @@ rebuild_on_access_failure = false
   remain fully visible.
 - `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Recognized images receive PNG
   thumbnails of up to 256 by 256 pixels; failures retain a regular preview and
-  the original content.
+  the original content. Rofi and Wofi receive absolute thumbnail paths, including
+  when the database directory is relative. Both show the regular text preview
+  when the path contains control characters or invalid UTF-8. Wofi also falls
+  back to text when the path contains a colon.
 - `sync_writes`: Synchronize affected history files and directories before
   returning. Defaults to `false`; see persistence below.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
