@@ -69,15 +69,18 @@ cliprust list | wofi -d | {
 
 Wofi can use `-k /dev/null` to prevent its cache from reordering entries.
 
-Delete a selected entry or clear history:
+Delete a selected entry, keep the 50 newest entries, or clear history:
 
 ```sh
 cliprust list | wofi -d | cliprust delete
+cliprust prune --keep 50
 cliprust clear
 ```
 
-Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
-content files and numbered thumbnails left by interrupted operations.
+`prune --keep N` removes entries older than the first N in `cliprust list`,
+along with their referenced thumbnails. Use `--keep 0` to remove every indexed
+entry. Pruning leaves orphan files alone. Use a directory dedicated to cliprust
+because `clear` also removes orphaned numeric content files and numbered thumbnails.
 
 `cliprust last` and `cliprust second-last` show the most recent entries. To copy a
 known entry directly:
@@ -178,8 +181,9 @@ A later invocation with `--sync-writes` does not flush all earlier asynchronous
 stores. Read-only commands do not synchronize history except when committing a
 required preview metadata upgrade.
 
-Missing metadata is rebuilt automatically from numeric content files. To rebuild
-damaged metadata explicitly:
+Missing metadata is rebuilt automatically from numeric content files, except
+when pruning. Plain `prune` does nothing if the index is missing and reports an
+error if it is corrupt. To rebuild metadata explicitly, use `--rebuild-db`:
 
 ```sh
 cliprust --rebuild-db list

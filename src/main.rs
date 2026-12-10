@@ -60,6 +60,12 @@ enum Commands {
     List,
     Decode,
     Delete,
+    /// Remove the oldest indexed entries and their referenced thumbnails.
+    Prune {
+        /// Number of newest entries to retain (zero removes all indexed entries).
+        #[arg(long, value_name = "N")]
+        keep: usize,
+    },
     Clear,
     Last,
     SecondLast,
@@ -83,6 +89,7 @@ enum PreparedCommand {
     List,
     Decode(usize),
     Delete(usize),
+    Prune(usize),
     Clear,
     Last,
     SecondLast,
@@ -147,8 +154,17 @@ fn run(args: Cli) -> io::Result<bool> {
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|error| with_context(error, "failed to acquire database lock"))?;
 
-    let mut clipboard_hist = load_history(&config, args.rebuild_db)
-        .map_err(|error| with_context(error, "failed to load history"))?;
+    let history = if matches!(command, PreparedCommand::Prune(_)) && !args.rebuild_db {
+        // Automatic recovery would turn orphan files into candidates for pruning.
+        match history::ClipboardHistory::from_file(&config.db_dir_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            result => result,
+        }
+    } else {
+        load_history(&config, args.rebuild_db)
+    };
+    let mut clipboard_hist =
+        history.map_err(|error| with_context(error, "failed to load history"))?;
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
     // Content files are never read or changed by this metadata-only migration.
@@ -172,6 +188,10 @@ fn run(args: Cli) -> io::Result<bool> {
             .map_err(|error| with_context(error, "failed to delete entry"))
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
+        PreparedCommand::Prune(keep) => {
+            clipboard_hist.prune(keep);
+            save_history(&mut clipboard_hist, &config).map(|()| Output::None)
+        }
         PreparedCommand::Clear => clipboard_hist
             .clear(&config)
             .map_err(|error| with_context(error, "failed to clear history"))
@@ -255,6 +275,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
             }
         }
         Commands::List => Ok(PreparedCommand::List),
+        Commands::Prune { keep } => Ok(PreparedCommand::Prune(keep)),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),

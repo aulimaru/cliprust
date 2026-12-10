@@ -377,7 +377,7 @@ impl ClipboardHistory {
                             self.history.push(index);
                         }
                         self.dirty |= promoted || config.sync_writes;
-                        self.enforce_limit(config.max_items);
+                        self.prune(config.max_items);
                         return Ok(());
                     }
                     Ok(None) => {}
@@ -415,18 +415,17 @@ impl ClipboardHistory {
             }
         }
         // Do not evict before dedupe or before the new content was saved.
-        self.enforce_limit(config.max_items);
+        self.prune(config.max_items);
         Ok(())
     }
 
-    fn enforce_limit(&mut self, limit: usize) {
-        let excess = self.history.len().saturating_sub(limit);
+    pub fn prune(&mut self, keep: usize) {
+        let excess = self.history.len().saturating_sub(keep);
         if excess == 0 {
             return;
         }
         self.dirty = true;
-        let removed: Vec<_> = self.history.drain(..excess).collect();
-        for index in removed {
+        for index in self.history.drain(..excess) {
             if let Some(entry) = self.bytes_map.remove(&index) {
                 self.pending_deletions.push(entry);
             }
@@ -1426,6 +1425,61 @@ mod tests {
         reloaded.delete_entry(1, &test.config).unwrap();
         reloaded.save(&test.config).unwrap();
         assert!(!test.config.db_dir_path.join("1").exists());
+    }
+
+    #[test]
+    fn prune_uses_history_order_and_leaves_orphans_on_disk() {
+        use clap::Parser;
+
+        let test = TestHistory::new();
+        let path = &test.config.db_dir_path;
+        let config_file = test.directory.join("config.toml");
+        test.config.to_file(&config_file).unwrap();
+        let prune = |keep: &str| {
+            let args = crate::Cli::try_parse_from([
+                "cliprust".as_ref(),
+                "--config".as_ref(),
+                config_file.as_os_str(),
+                "prune".as_ref(),
+                "--keep".as_ref(),
+                keep.as_ref(),
+            ])
+            .unwrap();
+            assert!(crate::run(args).unwrap());
+        };
+
+        fs::write(path.join("99"), b"orphan").unwrap();
+        create_private_dir(&path.join("thumbs")).unwrap();
+        fs::write(path.join("thumbs/2.jpg"), b"unreferenced").unwrap();
+        prune("0");
+        assert!(!path.join("db").exists());
+
+        let mut history = ClipboardHistory::new();
+        history.add_entry(b"text", &test.config).unwrap();
+        history.add_entry(&png(), &test.config).unwrap();
+        history.add_entry(b"text", &test.config).unwrap();
+        history.save(&test.config).unwrap();
+        assert!(path.join("thumbs/2.png").is_file());
+
+        prune("3");
+        assert_eq!(ClipboardHistory::from_file(path).unwrap().history, [2, 1]);
+        prune("1");
+        assert_eq!(ClipboardHistory::from_file(path).unwrap().history, [1]);
+        assert_eq!(fs::read(path.join("1")).unwrap(), b"text");
+        assert!(!path.join("2").exists());
+        assert!(!path.join("thumbs/2.png").exists());
+
+        prune("0");
+        assert!(ClipboardHistory::from_file(path)
+            .unwrap()
+            .history
+            .is_empty());
+        assert!(!path.join("1").exists());
+        assert_eq!(fs::read(path.join("99")).unwrap(), b"orphan");
+        assert_eq!(
+            fs::read(path.join("thumbs/2.jpg")).unwrap(),
+            b"unreferenced"
+        );
     }
 
     #[test]
