@@ -59,6 +59,10 @@ enum Commands {
     Store,
     List,
     Decode,
+    /// Copy an entry with wl-copy, reading a selection from stdin if ID is omitted.
+    Copy {
+        id: Option<usize>,
+    },
     Delete,
     Clear,
     Last,
@@ -82,6 +86,7 @@ enum PreparedCommand {
     Store(Vec<u8>),
     List,
     Decode(usize),
+    Copy(usize),
     Delete(usize),
     Clear,
     Last,
@@ -93,6 +98,7 @@ enum Output {
     None,
     List,
     Entry(std::fs::File),
+    Copy(std::fs::File),
     Line(Option<String>),
     Debug,
 }
@@ -152,10 +158,13 @@ fn run(args: Cli) -> io::Result<bool> {
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
     // Content files are never read or changed by this metadata-only migration.
-    if !matches!(command, PreparedCommand::Decode(_)) && clipboard_hist.refresh_preview_cache() {
+    let reads_entry = matches!(
+        command,
+        PreparedCommand::Decode(_) | PreparedCommand::Copy(_)
+    );
+    if !reads_entry && clipboard_hist.refresh_preview_cache() {
         save_history(&mut clipboard_hist, &config)?;
     }
-    let recover_failed_decode = matches!(command, PreparedCommand::Decode(_));
     let output = match command {
         PreparedCommand::Store(input) => clipboard_hist
             .add_entry(&input, &config)
@@ -167,6 +176,10 @@ fn run(args: Cli) -> io::Result<bool> {
             .open_entry(index, &config)
             .map(Output::Entry)
             .map_err(|error| with_context(error, "failed to decode entry")),
+        PreparedCommand::Copy(index) => clipboard_hist
+            .open_entry(index, &config)
+            .map(Output::Copy)
+            .map_err(|error| with_context(error, "failed to open entry for copying")),
         PreparedCommand::Delete(index) => clipboard_hist
             .delete_entry(index, &config)
             .map_err(|error| with_context(error, "failed to delete entry"))
@@ -182,11 +195,11 @@ fn run(args: Cli) -> io::Result<bool> {
         PreparedCommand::Debug => Ok(Output::Debug),
     };
 
-    // Recovery must finish while the lock is held. A failed decode can recover
+    // Recovery must finish while the lock is held. A failed entry read can recover
     // missing files, but a failed write must not reimport partially deleted data.
     if clipboard_hist.needs_rebuild
         && config.rebuild_on_access_failure
-        && (output.is_ok() || recover_failed_decode)
+        && (output.is_ok() || reads_entry)
     {
         eprintln!("Warning: missing files detected during operation. Rebuilding database...");
         let mut rebuilt = history::ClipboardHistory::rebuild_from_dir(&config.db_dir_path, &config)
@@ -203,7 +216,7 @@ fn run(args: Cli) -> io::Result<bool> {
         return Ok(true);
     }
 
-    // The history is an owned snapshot, and decode's file is already open.
+    // The history is an owned snapshot, and any selected file is already open.
     // Slow consumers therefore do not prevent another process from storing.
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
@@ -241,19 +254,19 @@ fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
 }
 
 fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
+    let mut read_input = || -> io::Result<Vec<u8>> {
+        let mut input = Vec::new();
+        reader
+            .read_to_end(&mut input)
+            .map_err(|error| with_context(error, "failed to read standard input"))?;
+        Ok(input)
+    };
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
-            let mut input = Vec::new();
-            reader
-                .read_to_end(&mut input)
-                .map_err(|error| with_context(error, "failed to read standard input"))?;
-            match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
-                Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
-                _ => unreachable!(),
-            }
-        }
+        Commands::Store => read_input().map(PreparedCommand::Store),
+        Commands::Decode => get_index(&read_input()?).map(PreparedCommand::Decode),
+        Commands::Copy { id: Some(index) } => Ok(PreparedCommand::Copy(index)),
+        Commands::Copy { id: None } => get_index(&read_input()?).map(PreparedCommand::Copy),
+        Commands::Delete => get_index(&read_input()?).map(PreparedCommand::Delete),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
@@ -279,6 +292,15 @@ fn write_output(
         }
         Output::Entry(mut file) => {
             io::copy(&mut file, writer)?;
+        }
+        Output::Copy(file) => {
+            let status = std::process::Command::new("wl-copy")
+                .stdin(file)
+                .status()
+                .map_err(|error| io::Error::other(format!("failed to run wl-copy: {error}")))?;
+            if !status.success() {
+                return Err(io::Error::other(format!("wl-copy failed: {status}")));
+            }
         }
         Output::Line(line) => {
             if let Some(header) = header {

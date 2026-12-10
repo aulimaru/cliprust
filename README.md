@@ -47,24 +47,18 @@ exec-once = wl-paste --watch cliprust store
 Select a previous entry with Wofi and copy its original content:
 
 ```sh
-cliprust list | wofi -d | cliprust decode | wl-copy
+cliprust list | wofi -d | cliprust copy
 ```
+
+If the picker is cancelled and produces no selection, `copy` exits with a
+failure and leaves the clipboard untouched. It also reports failure if the
+entry cannot be opened or `wl-copy` fails.
 
 To show image thumbnails with Wofi or Rofi:
 
 ```sh
-cliprust -g wofi list | wofi -d -I | cliprust decode | wl-copy
-cliprust -g rofi list | rofi -dmenu -show-icons | cliprust decode | wl-copy
-```
-
-To keep the current clipboard when the picker is cancelled, guard the selection:
-
-```sh
-cliprust list | wofi -d | {
-    IFS= read -r selection &&
-        test -n "$selection" &&
-        printf '%s\n' "$selection" | cliprust decode | wl-copy
-}
+cliprust -g wofi list | wofi -d -I | cliprust copy
+cliprust -g rofi list | rofi -dmenu -show-icons | cliprust copy
 ```
 
 Wofi can use `-k /dev/null` to prevent its cache from reordering entries.
@@ -83,8 +77,11 @@ content files and numbered thumbnails left by interrupted operations.
 known entry directly:
 
 ```sh
-printf '42\n' | cliprust decode | wl-copy
+cliprust copy 42
 ```
+
+Without an ID argument, `copy` accepts a numeric ID or a list selection on
+stdin, just like `decode`. Use `decode` to write the original bytes to stdout.
 
 Run `cliprust --help` for all commands and options.
 
@@ -121,8 +118,9 @@ rebuild_on_access_failure = false
   returning. Defaults to `false`; see persistence below.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
   `false`; other filesystem errors remain errors.
-- `rebuild_on_access_failure`: Rebuild metadata when store or decode detects a
-  missing content file. Defaults to `false`; a failed decode still reports failure.
+- `rebuild_on_access_failure`: Rebuild metadata when `store`, `decode`, or `copy`
+  detects a missing content file. Defaults to `false`. A failed read still reports
+  failure after the rebuild.
 
 Command-line options override the corresponding configuration value for the
 current invocation. For example:
@@ -159,9 +157,9 @@ readable in its history file and through `decode`. New files use Unix permission
 running as the same user.
 
 Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+than `decode` and `copy`. This does not change the original content files. If
+returning to an older cliprust binary, use its `--rebuild-db` option to
+reconstruct compatible metadata.
 
 ## Persistence and recovery
 
