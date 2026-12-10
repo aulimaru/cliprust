@@ -79,10 +79,15 @@ cliprust clear
 Use a directory dedicated to cliprust: `clear` also removes orphaned numeric
 content files and numbered thumbnails left by interrupted operations.
 
-`cliprust last` and `cliprust second-last` show the most recent entries. To copy a
-known entry directly:
+`cliprust last` and `cliprust second-last` show previews of the newest and
+previous entries, respectively. Add `--raw` to write the exact stored bytes to
+stdout without a header, index, or added newline. Both commands exit with failure
+if the requested entry does not exist.
+
+To copy the previous entry or a known entry by index:
 
 ```sh
+cliprust second-last --raw | wl-copy
 printf '42\n' | cliprust decode | wl-copy
 ```
 
@@ -121,8 +126,9 @@ rebuild_on_access_failure = false
   returning. Defaults to `false`; see persistence below.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
   `false`; other filesystem errors remain errors.
-- `rebuild_on_access_failure`: Rebuild metadata when store or decode detects a
-  missing content file. Defaults to `false`; a failed decode still reports failure.
+- `rebuild_on_access_failure`: Rebuild metadata when `store`, `decode`, or a
+  recent-entry command with `--raw` detects a missing content file.
+  Defaults to `false`; a failed read still reports failure.
 
 Command-line options override the corresponding configuration value for the
 current invocation. For example:
@@ -147,9 +153,10 @@ identified from raw stdin alone.
 
 Recognizable keys, tokens, credential assignments, private keys, and password-like
 or encoded opaque content are displayed as `[sensitive content]`. The entry
-remains selectable, and `decode` retrieves the original bytes. This protection
-also applies to `last`, `second-last`, and picker thumbnails. `debug` prints
-configuration, indices, and counts without clipboard previews.
+remains selectable. Redaction applies to the default previews from `last` and
+`second-last` and to picker thumbnails. Like `decode`, `last --raw` and
+`second-last --raw` reveal the original stored data, including hidden credentials.
+`debug` prints configuration, indices, and counts without clipboard previews.
 
 Detection is heuristic: some identifiers or hashes may be hidden, while weak
 passwords, natural-language passphrases, unfamiliar formats, and secrets in
@@ -159,9 +166,9 @@ readable in its history file and through `decode`. New files use Unix permission
 running as the same user.
 
 Old preview metadata is upgraded automatically on first use by commands other
-than `decode`. This does not change the original content files. If returning to
-an older cliprust binary, use its `--rebuild-db` option to reconstruct compatible
-metadata.
+than `decode`, `last --raw`, and `second-last --raw`. This does not change the
+original content files. If returning to an older cliprust binary, use its
+`--rebuild-db` option to reconstruct compatible metadata.
 
 ## Persistence and recovery
 
