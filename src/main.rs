@@ -94,7 +94,7 @@ enum Output {
     List,
     Entry(std::fs::File),
     Line(Option<String>),
-    Debug,
+    Debug(PathBuf),
 }
 
 fn run(args: Cli) -> io::Result<bool> {
@@ -179,7 +179,7 @@ fn run(args: Cli) -> io::Result<bool> {
             .map(|()| Output::None),
         PreparedCommand::Last => Ok(Output::Line(clipboard_hist.last(&config))),
         PreparedCommand::SecondLast => Ok(Output::Line(clipboard_hist.second_last(&config))),
-        PreparedCommand::Debug => Ok(Output::Debug),
+        PreparedCommand::Debug => Ok(Output::Debug(config_path)),
     };
 
     // Recovery must finish while the lock is held. A failed decode can recover
@@ -289,9 +289,11 @@ fn write_output(
                 None => return Ok(false),
             }
         }
-        Output::Debug => {
+        Output::Debug(config_path) => {
+            let config_path = std::path::absolute(config_path)?;
             writeln!(writer, "{config:?}")?;
             writeln!(writer, "{history:?}")?;
+            writeln!(writer, "config_path: {config_path:?}")?;
         }
     }
     Ok(true)
