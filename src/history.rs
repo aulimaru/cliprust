@@ -479,24 +479,14 @@ impl ClipboardHistory {
         Ok(())
     }
 
-    pub fn last(&self, config: &Config) -> Option<String> {
-        let index = self.history.last()?;
-        Some(
-            self.bytes_map
-                .get(index)?
-                .preview
-                .to_preview(*index, config),
-        )
+    pub fn recent_index(&self, offset: usize) -> Option<usize> {
+        self.history.iter().rev().nth(offset).copied()
     }
 
-    pub fn second_last(&self, config: &Config) -> Option<String> {
-        let index = self.history.get(self.history.len().checked_sub(2)?)?;
-        Some(
-            self.bytes_map
-                .get(index)?
-                .preview
-                .to_preview(*index, config),
-        )
+    pub fn recent_preview(&self, offset: usize, config: &Config) -> Option<String> {
+        let index = self.recent_index(offset)?;
+        let entry = self.bytes_map.get(&index)?;
+        Some(entry.preview.to_preview(index, config))
     }
 
     pub fn clear(&mut self, config: &Config) -> io::Result<()> {
@@ -1218,7 +1208,7 @@ mod tests {
         for mode in [ThumbMode::None, ThumbMode::Wofi, ThumbMode::Rofi] {
             test.config.generate_thumb = mode;
             assert_eq!(
-                loaded.last(&test.config).unwrap(),
+                loaded.recent_preview(0, &test.config).unwrap(),
                 format!("2\t{REDACTED_PREVIEW}")
             );
         }
@@ -1465,9 +1455,15 @@ mod tests {
         let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
         assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (256, 85));
         test.config.generate_thumb = ThumbMode::Rofi;
-        assert!(history.last(&test.config).unwrap().contains("\0icon\x1f"));
+        assert!(history
+            .recent_preview(0, &test.config)
+            .unwrap()
+            .contains("\0icon\x1f"));
         test.config.generate_thumb = ThumbMode::Wofi;
-        assert!(history.last(&test.config).unwrap().starts_with("1\t:img:"));
+        assert!(history
+            .recent_preview(0, &test.config)
+            .unwrap()
+            .starts_with("1\t:img:"));
         history.clear(&test.config).unwrap();
         history.save(&test.config).unwrap();
         assert!(!thumbnail.exists());

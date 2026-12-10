@@ -61,9 +61,16 @@ enum Commands {
     Decode,
     Delete,
     Clear,
-    Last,
-    SecondLast,
+    Last(RecentArgs),
+    SecondLast(RecentArgs),
     Debug,
+}
+
+#[derive(clap::Args, Debug)]
+struct RecentArgs {
+    /// Write the original stored bytes, including content hidden in previews.
+    #[arg(long)]
+    raw: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -81,12 +88,16 @@ fn main() -> std::process::ExitCode {
 enum PreparedCommand {
     Store(Vec<u8>),
     List,
-    Decode(usize),
+    Decode(EntrySelector),
     Delete(usize),
     Clear,
-    Last,
-    SecondLast,
+    RecentPreview(usize),
     Debug,
+}
+
+enum EntrySelector {
+    Index(usize),
+    Recent(usize),
 }
 
 enum Output {
@@ -163,10 +174,19 @@ fn run(args: Cli) -> io::Result<bool> {
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
         PreparedCommand::List => Ok(Output::List),
-        PreparedCommand::Decode(index) => clipboard_hist
-            .open_entry(index, &config)
-            .map(Output::Entry)
-            .map_err(|error| with_context(error, "failed to decode entry")),
+        PreparedCommand::Decode(selector) => {
+            let index = match selector {
+                EntrySelector::Index(index) => Some(index),
+                EntrySelector::Recent(offset) => clipboard_hist.recent_index(offset),
+            };
+            let Some(index) = index else {
+                return Ok(false);
+            };
+            clipboard_hist
+                .open_entry(index, &config)
+                .map(Output::Entry)
+                .map_err(|error| with_context(error, "failed to decode entry"))
+        }
         PreparedCommand::Delete(index) => clipboard_hist
             .delete_entry(index, &config)
             .map_err(|error| with_context(error, "failed to delete entry"))
@@ -177,8 +197,9 @@ fn run(args: Cli) -> io::Result<bool> {
             .map_err(|error| with_context(error, "failed to clear history"))
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
-        PreparedCommand::Last => Ok(Output::Line(clipboard_hist.last(&config))),
-        PreparedCommand::SecondLast => Ok(Output::Line(clipboard_hist.second_last(&config))),
+        PreparedCommand::RecentPreview(offset) => {
+            Ok(Output::Line(clipboard_hist.recent_preview(offset, &config)))
+        }
         PreparedCommand::Debug => Ok(Output::Debug),
     };
 
@@ -249,16 +270,29 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
                 .map_err(|error| with_context(error, "failed to read standard input"))?;
             match command {
                 Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
+                Commands::Decode => {
+                    let index = get_index(&input)?;
+                    Ok(PreparedCommand::Decode(EntrySelector::Index(index)))
+                }
                 Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
                 _ => unreachable!(),
             }
         }
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
-        Commands::Last => Ok(PreparedCommand::Last),
-        Commands::SecondLast => Ok(PreparedCommand::SecondLast),
+        Commands::Last(args) => Ok(args.prepare(0)),
+        Commands::SecondLast(args) => Ok(args.prepare(1)),
         Commands::Debug => Ok(PreparedCommand::Debug),
+    }
+}
+
+impl RecentArgs {
+    fn prepare(self, offset: usize) -> PreparedCommand {
+        if self.raw {
+            PreparedCommand::Decode(EntrySelector::Recent(offset))
+        } else {
+            PreparedCommand::RecentPreview(offset)
+        }
     }
 }
 
