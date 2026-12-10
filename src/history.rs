@@ -7,7 +7,7 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Serialize, Deserialize)]
 pub struct ClipboardHistory {
@@ -479,6 +479,54 @@ impl ClipboardHistory {
         Ok(())
     }
 
+    pub fn expire(
+        &mut self,
+        older_than: Duration,
+        now: SystemTime,
+        config: &Config,
+    ) -> io::Result<()> {
+        let mut expired = Vec::new();
+        for &index in &self.history {
+            let metadata = fs::symlink_metadata(config.db_dir_path.join(index.to_string()))
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("cannot inspect entry {index}: {e}"))
+                })?;
+            if !metadata.is_file() {
+                return Err(invalid_data(format!("entry {index} is not a regular file")));
+            }
+            if now
+                .duration_since(metadata.modified()?)
+                .is_ok_and(|age| age > older_than)
+            {
+                expired.push(index);
+            }
+        }
+        if !expired.is_empty() {
+            if expired
+                .iter()
+                .any(|index| self.bytes_map[index].preview.thumbnail().is_some())
+            {
+                // Cleanup uses paths relative to thumbs. Check the directory
+                // before committing so cleanup cannot follow an existing symlink.
+                match fs::symlink_metadata(config.db_dir_path.join("thumbs")) {
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(invalid_data("thumbs is not a directory"));
+                    }
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+            for index in expired {
+                self.pending_deletions
+                    .push(self.bytes_map.remove(&index).unwrap());
+            }
+            self.history
+                .retain(|index| self.bytes_map.contains_key(index));
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
     pub fn last(&self, config: &Config) -> Option<String> {
         let index = self.history.last()?;
         Some(
@@ -812,7 +860,11 @@ fn atomic_write(
 fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("failed to remove {}: {e}", path.display()),
+        )),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -875,7 +927,6 @@ fn append_preview_text(output: &mut String, text: &str, mut remaining: usize) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::time::Duration;
 
     struct TestHistory {
         directory: PathBuf,
@@ -1426,6 +1477,102 @@ mod tests {
         reloaded.delete_entry(1, &test.config).unwrap();
         reloaded.save(&test.config).unwrap();
         assert!(!test.config.db_dir_path.join("1").exists());
+    }
+
+    #[test]
+    fn expire_keeps_cutoff_newer_future_and_unindexed_files() {
+        let test = TestHistory::new();
+        let path = &test.config.db_dir_path;
+        let mut history = ClipboardHistory::new();
+        for content in [&png()[..], b"at cutoff", b"newer", b"future", b"also old"] {
+            history.add_entry(content, &test.config).unwrap();
+        }
+        history.save(&test.config).unwrap();
+        fs::write(path.join("9"), b"orphan content").unwrap();
+        fs::write(path.join("thumbs/9.png"), b"orphan thumbnail").unwrap();
+        for (index, seconds) in [(1, 89), (2, 90), (3, 91), (4, 101), (5, 85), (9, 80)] {
+            File::open(path.join(index.to_string()))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        #[cfg(unix)]
+        {
+            fs::rename(path.join("thumbs"), path.join("saved-thumbs")).unwrap();
+            std::os::unix::fs::symlink(path.join("saved-thumbs"), path.join("thumbs")).unwrap();
+            assert!(history
+                .expire(Duration::from_secs(10), now, &test.config)
+                .is_err());
+            fs::remove_file(path.join("thumbs")).unwrap();
+            fs::rename(path.join("saved-thumbs"), path.join("thumbs")).unwrap();
+        }
+        history
+            .expire(Duration::from_secs(10), now, &test.config)
+            .unwrap();
+        for name in ["1", "5", "thumbs/1.png"] {
+            assert!(path.join(name).is_file());
+        }
+        history.save(&test.config).unwrap();
+        assert_eq!(
+            ClipboardHistory::from_file(path).unwrap().history,
+            [2, 3, 4]
+        );
+        for name in ["1", "5", "thumbs/1.png"] {
+            assert!(!path.join(name).exists());
+        }
+        for name in ["2", "3", "4", "9", "thumbs/9.png"] {
+            assert!(path.join(name).is_file());
+        }
+    }
+
+    #[test]
+    fn expire_cli_requires_intact_index_and_all_indexed_content() {
+        use clap::Parser;
+
+        let mut test = TestHistory::new();
+        test.config.rebuild_db_on_corrupt = true;
+        test.config.rebuild_on_access_failure = true;
+        test.config.max_items = 1;
+        let config_path = test.directory.join("config.toml");
+        test.config.to_file(&config_path).unwrap();
+        let expire = |force_rebuild: bool| {
+            let mut args = vec!["cliprust", "--config", config_path.to_str().unwrap()];
+            if force_rebuild {
+                args.push("--rebuild-db");
+            }
+            args.extend(["expire", "--older-than", "1s"]);
+            crate::run(crate::Cli::try_parse_from(args).unwrap()).unwrap_err()
+        };
+        let path = &test.config.db_dir_path;
+        fs::write(path.join("8"), b"orphan").unwrap();
+        fs::write(path.join("9"), b"another orphan").unwrap();
+        assert_eq!(expire(true).kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(expire(false).kind(), io::ErrorKind::NotFound);
+        assert!(!path.join("db").exists());
+        fs::write(path.join("db"), b"corrupt").unwrap();
+        assert_eq!(expire(false).kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(path.join("db")).unwrap(), b"corrupt");
+
+        let mut history = ClipboardHistory::new();
+        test.config.max_items = 2;
+        history.add_entry(b"old", &test.config).unwrap();
+        history.add_entry(b"missing", &test.config).unwrap();
+        history.bytes_map.get_mut(&1).unwrap().preview = Preview::Text("old".into());
+        history.save(&test.config).unwrap();
+        let original_db = fs::read(path.join("db")).unwrap();
+        File::open(path.join("1"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        fs::remove_file(path.join("2")).unwrap();
+        let error = expire(false);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("entry 2"));
+        assert_eq!(fs::read(path.join("db")).unwrap(), original_db);
+        for name in ["1", "8", "9"] {
+            assert!(path.join(name).is_file());
+        }
     }
 
     #[test]

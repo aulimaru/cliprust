@@ -6,6 +6,7 @@ use clap::Subcommand;
 use config::ThumbMode;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,6 +62,12 @@ enum Commands {
     Decode,
     Delete,
     Clear,
+    /// Remove indexed entries older than the given age
+    Expire {
+        /// Age based on content-file modification time, e.g. 30d (units: s, m, h, d, w)
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        older_than: Duration,
+    },
     Last,
     SecondLast,
     Debug,
@@ -84,6 +91,7 @@ enum PreparedCommand {
     Decode(usize),
     Delete(usize),
     Clear,
+    Expire(Duration),
     Last,
     SecondLast,
     Debug,
@@ -98,6 +106,12 @@ enum Output {
 }
 
 fn run(args: Cli) -> io::Result<bool> {
+    if args.rebuild_db && matches!(args.cmd, Commands::Expire { .. }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--rebuild-db cannot be used with expire",
+        ));
+    }
     // wl-paste --watch binds this state to the offered clipboard contents,
     // including x-kde-passwordManagerHint. Skip before reading sensitive stdin
     // or creating/loading any configuration or history files.
@@ -147,12 +161,20 @@ fn run(args: Cli) -> io::Result<bool> {
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|error| with_context(error, "failed to acquire database lock"))?;
 
-    let mut clipboard_hist = load_history(&config, args.rebuild_db)
-        .map_err(|error| with_context(error, "failed to load history"))?;
+    let mut clipboard_hist = if matches!(command, PreparedCommand::Expire(_)) {
+        history::ClipboardHistory::from_file(&config.db_dir_path)
+    } else {
+        load_history(&config, args.rebuild_db)
+    }
+    .map_err(|error| with_context(error, "failed to load history"))?;
     // Upgrade legacy preview metadata once, under the same lock and atomic
     // write policy as other changes. Later commands reuse the classification.
     // Content files are never read or changed by this metadata-only migration.
-    if !matches!(command, PreparedCommand::Decode(_)) && clipboard_hist.refresh_preview_cache() {
+    if !matches!(
+        command,
+        PreparedCommand::Decode(_) | PreparedCommand::Expire(_)
+    ) && clipboard_hist.refresh_preview_cache()
+    {
         save_history(&mut clipboard_hist, &config)?;
     }
     let recover_failed_decode = matches!(command, PreparedCommand::Decode(_));
@@ -175,6 +197,11 @@ fn run(args: Cli) -> io::Result<bool> {
         PreparedCommand::Clear => clipboard_hist
             .clear(&config)
             .map_err(|error| with_context(error, "failed to clear history"))
+            .and_then(|()| save_history(&mut clipboard_hist, &config))
+            .map(|()| Output::None),
+        PreparedCommand::Expire(older_than) => clipboard_hist
+            .expire(older_than, SystemTime::now(), &config)
+            .map_err(|error| with_context(error, "failed to expire history"))
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
         PreparedCommand::Last => Ok(Output::Line(clipboard_hist.last(&config))),
@@ -256,6 +283,7 @@ fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<Prepare
         }
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
+        Commands::Expire { older_than } => Ok(PreparedCommand::Expire(older_than)),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),
@@ -295,6 +323,31 @@ fn write_output(
         }
     }
     Ok(true)
+}
+
+fn parse_duration(value: &str) -> Result<Duration, &'static str> {
+    const FORMAT: &str = "expected a positive integer followed by s, m, h, d, or w";
+    let unit_start = value.find(|c: char| !c.is_ascii_digit()).ok_or(FORMAT)?;
+    let (count, unit) = value.split_at(unit_start);
+    let multiplier = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 604800,
+        _ => return Err(FORMAT),
+    };
+    if count.is_empty() {
+        return Err(FORMAT);
+    }
+    let count: u64 = count.parse().map_err(|_| "duration is too large")?;
+    if count == 0 {
+        return Err(FORMAT);
+    }
+    count
+        .checked_mul(multiplier)
+        .map(Duration::from_secs)
+        .ok_or("duration is too large")
 }
 
 fn get_index(input: &[u8]) -> io::Result<usize> {
@@ -366,8 +419,37 @@ fn load_history(
 
 #[cfg(test)]
 mod tests {
-    use super::get_index;
+    use super::{get_index, parse_duration};
     use std::io;
+
+    #[test]
+    fn expire_duration_requires_a_positive_whole_number_and_unit() {
+        for (value, seconds) in [
+            ("1s", 1),
+            ("2m", 120),
+            ("3h", 10800),
+            ("4d", 345600),
+            ("5w", 3024000),
+            ("18446744073709551615s", u64::MAX),
+        ] {
+            assert_eq!(parse_duration(value).unwrap().as_secs(), seconds);
+        }
+        for value in [
+            "",
+            "0d",
+            "1",
+            "h",
+            "-1s",
+            "+1s",
+            "1.5h",
+            "1h30m",
+            "2M",
+            "18446744073709551616s",
+            "18446744073709551615m",
+        ] {
+            assert!(parse_duration(value).is_err(), "{value}");
+        }
+    }
 
     #[test]
     fn index_ignores_binary_preview() {
