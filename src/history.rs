@@ -197,6 +197,26 @@ impl Preview {
         }
     }
 
+    fn picker_thumbnail_path(&self, config: &Config) -> Option<String> {
+        if config.generate_thumb == ThumbMode::None {
+            return None;
+        }
+        let file = self.thumbnail()?;
+        let path = std::path::absolute(&config.db_dir_path)
+            .ok()?
+            .join("thumbs")
+            .join(file)
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        if path.contains(char::is_control)
+            || (config.generate_thumb == ThumbMode::Wofi && path.contains(':'))
+        {
+            return None;
+        }
+        Some(path)
+    }
+
     fn has_current_policy(&self) -> bool {
         matches!(
             self,
@@ -242,24 +262,13 @@ impl Preview {
         let mut output =
             String::with_capacity(text.len().min(config.preview_width).saturating_add(32));
         write!(output, "{index}\t").unwrap();
-        match self.thumbnail() {
-            Some(file) => {
-                let path = config.db_dir_path.join("thumbs").join(file);
-                match config.generate_thumb {
-                    ThumbMode::Wofi => {
-                        write!(output, ":img:{}:text:", path.display()).unwrap();
-                        append_preview_text(&mut output, text, config.preview_width);
-                    }
-                    ThumbMode::Rofi => {
-                        append_preview_text(&mut output, text, config.preview_width);
-                        write!(output, "\0icon\x1f{}", path.display()).unwrap();
-                    }
-                    ThumbMode::None => {
-                        append_preview_text(&mut output, text, config.preview_width);
-                    }
-                }
-            }
-            None => append_preview_text(&mut output, text, config.preview_width),
+        let path = self.picker_thumbnail_path(config);
+        if let (ThumbMode::Wofi, Some(path)) = (config.generate_thumb, &path) {
+            write!(output, ":img:{path}:text:").unwrap();
+        }
+        append_preview_text(&mut output, text, config.preview_width);
+        if let (ThumbMode::Rofi, Some(path)) = (config.generate_thumb, &path) {
+            write!(output, "\0icon\x1f{path}").unwrap();
         }
         output
     }
@@ -1458,19 +1467,55 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_use_png_and_picker_formats_remain_valid() {
-        let mut test = TestHistory::new();
+    fn thumbnails_are_resized_to_png_and_cleared_with_history() {
+        let test = TestHistory::new();
         let mut history = ClipboardHistory::new();
         history.add_entry(&png(), &test.config).unwrap();
         let thumbnail = test.config.db_dir_path.join("thumbs/1.png");
         assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (256, 85));
-        test.config.generate_thumb = ThumbMode::Rofi;
-        assert!(history.last(&test.config).unwrap().contains("\0icon\x1f"));
-        test.config.generate_thumb = ThumbMode::Wofi;
-        assert!(history.last(&test.config).unwrap().starts_with("1\t:img:"));
         history.clear(&test.config).unwrap();
         history.save(&test.config).unwrap();
         assert!(!thumbnail.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_rows_only_include_representable_thumbnail_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let preview = Preview::CheckedThumb("image/png".into(), "1.png".into(), POLICY_VERSION);
+        let mut config = crate::config::default_config().unwrap();
+        let plain = "1\timage/png";
+        for (mode, normal, with_colon) in [
+            (
+                ThumbMode::Rofi,
+                "1\timage/png\0icon\x1f/my 剪贴板/thumbs/1.png",
+                "1\timage/png\0icon\x1f/a:text:b/thumbs/1.png",
+            ),
+            (
+                ThumbMode::Wofi,
+                "1\t:img:/my 剪贴板/thumbs/1.png:text:image/png",
+                plain,
+            ),
+        ] {
+            config.generate_thumb = mode;
+            for dir in [b"/a\nb".as_slice(), b"/a\x1fb", b"/a\xffb"] {
+                config.db_dir_path = OsStr::from_bytes(dir).into();
+                assert_eq!(preview.to_preview(1, &config), plain);
+            }
+
+            config.db_dir_path = "/my 剪贴板".into();
+            assert_eq!(preview.to_preview(1, &config), normal);
+
+            config.db_dir_path = "/a:text:b".into();
+            assert_eq!(preview.to_preview(1, &config), with_colon);
+
+            config.db_dir_path = std::env::current_dir().unwrap().join("relative history");
+            let absolute_row = preview.to_preview(1, &config);
+            config.db_dir_path = "relative history".into();
+            assert_eq!(preview.to_preview(1, &config), absolute_row);
+        }
     }
 
     #[test]
