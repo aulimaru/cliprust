@@ -242,18 +242,15 @@ fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
 
 fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
+        Commands::Store => {
             let mut input = Vec::new();
             reader
                 .read_to_end(&mut input)
                 .map_err(|error| with_context(error, "failed to read standard input"))?;
-            match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
-                Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
-                Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
-                _ => unreachable!(),
-            }
+            Ok(PreparedCommand::Store(input))
         }
+        Commands::Decode => read_index(reader).map(PreparedCommand::Decode),
+        Commands::Delete => read_index(reader).map(PreparedCommand::Delete),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Last => Ok(PreparedCommand::Last),
@@ -297,25 +294,48 @@ fn write_output(
     Ok(true)
 }
 
-fn get_index(input: &[u8]) -> io::Result<usize> {
-    let invalid_index = || {
+fn read_index(mut reader: impl Read) -> io::Result<usize> {
+    let mut index = None;
+    let mut finished = false;
+    let mut buffer = [0; 4096];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(with_context(error, "failed to read standard input")),
+        };
+        if finished {
+            continue;
+        }
+        for &byte in &buffer[..count] {
+            if byte.is_ascii_whitespace() {
+                if index.is_none() {
+                    continue;
+                }
+                finished = true;
+                break;
+            }
+
+            index = if byte.is_ascii_digit() {
+                index
+                    .unwrap_or(0usize)
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(usize::from(byte - b'0')))
+            } else {
+                None
+            };
+            if index.is_none() {
+                finished = true;
+                break;
+            }
+        }
+    }
+    index.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a numeric history index",
         )
-    };
-    let token = input
-        .split(u8::is_ascii_whitespace)
-        .find(|token| !token.is_empty())
-        .ok_or_else(invalid_index)?;
-    if !token.iter().all(u8::is_ascii_digit) {
-        return Err(invalid_index());
-    }
-    token.iter().try_fold(0usize, |index, digit| {
-        index
-            .checked_mul(10)
-            .and_then(|index| index.checked_add(usize::from(digit - b'0')))
-            .ok_or_else(invalid_index)
     })
 }
 
@@ -366,13 +386,22 @@ fn load_history(
 
 #[cfg(test)]
 mod tests {
-    use super::get_index;
-    use std::io;
+    use super::read_index;
+    use std::io::{self, Read};
 
     #[test]
-    fn index_ignores_binary_preview() {
-        assert_eq!(get_index(b"  \t42\t\xff\x00\xfe\n").unwrap(), 42);
-        assert_eq!(get_index(b"0007\nsecond selection").unwrap(), 7);
+    fn index_spans_reads_and_discards_the_rest_of_the_selection() {
+        for (token, expected) in [(b"42".as_slice(), Some(42)), (b"4x", None)] {
+            let mut tail = io::repeat(0xff).take(100_000);
+            let input = io::repeat(b' ')
+                .take(10_000)
+                .chain(io::repeat(b'0').take(10_000))
+                .chain(token)
+                .chain(b"\t".as_slice())
+                .chain(&mut tail);
+            assert_eq!(read_index(input).ok(), expected);
+            assert_eq!(tail.limit(), 0);
+        }
     }
 
     #[test]
@@ -387,14 +416,14 @@ mod tests {
             b"12\xff\tpreview",
         ] {
             assert_eq!(
-                get_index(input).unwrap_err().kind(),
+                read_index(input).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }
         let maximum = usize::MAX.to_string();
-        assert_eq!(get_index(maximum.as_bytes()).unwrap(), usize::MAX);
+        assert_eq!(read_index(maximum.as_bytes()).unwrap(), usize::MAX);
         assert_eq!(
-            get_index(format!("{maximum}0").as_bytes())
+            read_index(format!("{maximum}0").as_bytes())
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput

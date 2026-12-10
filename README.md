@@ -86,6 +86,11 @@ known entry directly:
 printf '42\n' | cliprust decode | wl-copy
 ```
 
+`decode` and `delete` use the first ASCII-whitespace-delimited token as the
+decimal history index. Both commands consume the rest of stdin before accessing
+history. Picker previews and additional rows may contain arbitrary bytes and
+are discarded as they arrive.
+
 Run `cliprust --help` for all commands and options.
 
 ## Configuration
