@@ -1,11 +1,28 @@
 # Sensitive clipboard entries
 
-`cliprust store` skips an event marked `CLIPBOARD_STATE=sensitive` before
+By default, `cliprust store` skips an event marked `CLIPBOARD_STATE=sensitive` before
 reading stdin or opening the configuration or database. This includes
 `x-kde-passwordManagerHint` when the clipboard producer and watcher forward
 that hint. A skipped event has no history entry or length measurement.
 
-## Choose what to store
+To record lengths for marked events, opt in on the watcher's `store` command.
+
+```sh
+wl-paste --watch cliprust store --count-marked
+```
+
+With this flag, cliprust counts marked input in a fixed-size memory buffer.
+Only the completed summary enters history, regardless of `sensitive_storage` or file
+type. Valid UTF-8 produces `[sensitive content] (X bytes, Y characters)`.
+Characters are Unicode scalar values, including NUL, whitespace and combining
+marks. Invalid UTF-8, including an incomplete final character, produces
+`[sensitive content] (X bytes)`. Empty input is skipped. A read or count
+failure discards the partial counts. Both summary forms remain visible at any
+preview width, survive `purge-sensitive`, and decode as the summary itself,
+including after a rebuild. Unmarked events follow the configured storage
+policy with or without the flag.
+
+## Choose what to store for unmarked events
 
 | `sensitive_storage` | Numeric file and `decode` | List and picker preview |
 | --- | --- | --- |
@@ -58,9 +75,10 @@ can read them.
   credential-like names can match. A match establishes neither validity nor
   ownership of a credential.
 
-Length-only capture and purge inspect complete UTF-8 text. Recognized binary
-formats, invalid UTF-8 and NUL-containing payloads are excluded. Text formats
-such as shell scripts, HTML and PEM are eligible. Binary signatures can coincide
+Credential detection for length-only capture and purge inspects complete UTF-8
+text. Recognized binary formats, invalid UTF-8 and NUL-containing payloads are
+excluded. Text formats such as shell scripts, HTML and PEM are eligible.
+Binary signatures can coincide
 with the beginning of ordinary text. The detector does not unpack archives,
 extract text from images or documents, decode arbitrary encodings, or discover
 every password. Weak passwords, natural-language passphrases, unfamiliar token

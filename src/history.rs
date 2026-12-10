@@ -198,18 +198,23 @@ impl Preview {
     }
 
     fn has_current_policy(&self) -> bool {
-        matches!(
-            self,
-            Self::CheckedText(_, version) | Self::CheckedThumb(_, _, version)
-                if *version == POLICY_VERSION
-        )
+        match self {
+            Self::CheckedText(text, version) | Self::CheckedThumb(text, _, version) => {
+                match (*version, POLICY_VERSION) {
+                    // Only byte-only markers changed between these policies.
+                    (2, 3) => !text.ends_with(" bytes)") || !sensitive::is_length_summary(text),
+                    (cached, current) => cached == current,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn refresh_cache(&mut self) -> bool {
         if self.has_current_policy() {
             return false;
         }
-        let redact = sensitive::is_sensitive_cache(self.text());
+        let redact = self.protected_text() == Some(REDACTED_PREVIEW);
         let cached_text = |text: &mut String| {
             if redact {
                 REDACTED_PREVIEW.to_owned()
@@ -232,7 +237,14 @@ impl Preview {
     fn protected_text(&self) -> Option<&str> {
         let text = self.text();
         if sensitive::is_length_summary(text) {
-            Some(text)
+            // Only text caches from policies that verified the entire marker
+            // distinguish a stored summary from truncated or trimmed input.
+            let verified = match self {
+                Self::CheckedText(_, 2) => !text.ends_with(" bytes)"),
+                Self::CheckedText(_, 3) => true,
+                _ => false,
+            };
+            Some(if verified { text } else { REDACTED_PREVIEW })
         } else if text == REDACTED_PREVIEW
             || (!self.has_current_policy() && sensitive::is_sensitive_cache(text))
         {
@@ -375,9 +387,9 @@ impl ClipboardHistory {
             ));
         }
         let summary = match config.sensitive_storage {
-            SensitiveStorage::LengthOnly => {
-                sensitive::sensitive_text(content).map(sensitive::length_summary)
-            }
+            SensitiveStorage::LengthOnly => sensitive::sensitive_text(content).map(|text| {
+                sensitive::length_summary(text.len() as u64, Some(text.chars().count() as u64))
+            }),
             SensitiveStorage::Redact => None,
         };
         let content = summary.as_ref().map_or(content, |text| text.as_bytes());
@@ -399,9 +411,27 @@ impl ClipboardHistory {
         };
         for i in (self.history.len() - dedupe_depth..self.history.len()).rev() {
             let index = self.history[i];
-            if let Some(entry) = self.bytes_map.get(&index) {
+            if let Some(entry) = self.bytes_map.get_mut(&index) {
                 match entry.matches(content, config, &mut buffer, directory.as_ref()) {
                     Ok(Some(file)) => {
+                        // A cache upgrade can conservatively hide an old literal
+                        // marker. A byte-exact dedupe match now verifies it.
+                        if content.starts_with(REDACTED_PREVIEW.as_bytes())
+                            && entry.preview.protected_text() == Some(REDACTED_PREVIEW)
+                        {
+                            if let Some(marker) = std::str::from_utf8(content)
+                                .ok()
+                                .filter(|text| sensitive::is_length_summary(text))
+                            {
+                                if entry.preview.thumbnail().is_some() {
+                                    // Keep a legacy thumbnail attached to its
+                                    // protected entry until deletion or rebuild.
+                                    continue;
+                                }
+                                entry.preview = Preview::CheckedText(marker.into(), POLICY_VERSION);
+                                self.dirty = true;
+                            }
+                        }
                         let promoted = i + 1 != self.history.len();
                         if promoted {
                             // Only a promotion changes recovery order. Reuse the
@@ -1101,6 +1131,63 @@ mod tests {
     }
 
     #[test]
+    fn length_markers_require_an_exact_content_match() {
+        let mut test = TestHistory::new();
+        test.config.preview_width = 0;
+        let marker = "[sensitive content] (17 bytes)";
+        let both = "[sensitive content] (17 bytes, 10 characters)";
+        assert_eq!(
+            Preview::CheckedText(both.into(), 2).protected_text(),
+            Some(both)
+        );
+        for label in [marker, both] {
+            assert_eq!(
+                Preview::CheckedText(label.into(), 3).protected_text(),
+                Some(label)
+            );
+            for mut preview in [
+                Preview::Text(label.into()),
+                Preview::Thumb(label.into(), "1.png".into()),
+                Preview::CheckedText(label.into(), 0),
+                Preview::CheckedText(label.into(), 1),
+                Preview::CheckedText(label.into(), 4),
+                Preview::CheckedThumb(label.into(), "1.png".into(), 2),
+                Preview::CheckedThumb(label.into(), "1.png".into(), 3),
+            ] {
+                assert_eq!(preview.protected_text(), Some(REDACTED_PREVIEW));
+                preview.refresh_cache();
+                assert_eq!(preview.protected_text(), Some(REDACTED_PREVIEW));
+            }
+        }
+        let mut history = ClipboardHistory::new();
+        for original in [format!("{marker}\n"), marker.to_owned()] {
+            history
+                .add_entry(original.as_bytes(), &test.config)
+                .unwrap();
+        }
+        assert_eq!(history.bytes_map[&1].preview.text(), REDACTED_PREVIEW);
+        // Policy 2 cached identical text for both of these entries.
+        for entry in history.bytes_map.values_mut() {
+            entry.preview = Preview::CheckedText(marker.into(), 2);
+        }
+        for row in history.panel_rows(&test.config) {
+            let row = toml::Value::try_from(&row).unwrap();
+            assert_eq!(row["privacy"].as_str(), Some("redacted"));
+        }
+        history.refresh_preview_cache();
+        history.add_entry(marker.as_bytes(), &test.config).unwrap();
+        let rows = history.panel_rows(&test.config);
+        let exact = toml::Value::try_from(&rows[0]).unwrap();
+        assert_eq!(exact["privacy"].as_str(), Some("length-only"));
+        assert_eq!(exact["preview"].as_str(), Some(marker));
+        assert_eq!(exact["bytes"].as_integer(), Some(marker.len() as i64));
+        assert_eq!(
+            history.second_last(&test.config).unwrap(),
+            format!("1\t{REDACTED_PREVIEW}")
+        );
+    }
+
+    #[test]
     fn purge_plans_from_complete_indexed_text_and_cleans_legacy_thumbnails() {
         let mut test = TestHistory::new();
         test.config.sync_writes = true;
@@ -1512,10 +1599,7 @@ mod tests {
         let mut test = TestHistory::new();
         test.config.generate_thumb = ThumbMode::Wofi;
         let secret = "token=SYNTHETIC_DO_NOT_USE";
-        for version in [
-            POLICY_VERSION.wrapping_sub(1),
-            POLICY_VERSION.wrapping_add(1),
-        ] {
+        for version in [1, POLICY_VERSION.wrapping_add(1)] {
             for mut preview in [
                 Preview::CheckedText(secret.into(), version),
                 Preview::CheckedThumb(secret.into(), "1.png".into(), version),
@@ -1536,13 +1620,12 @@ mod tests {
                 assert!(!preview.refresh_cache());
             }
         }
-        let mut ordinary =
-            Preview::CheckedText("ordinary note".into(), POLICY_VERSION.wrapping_sub(1));
+        let mut ordinary = Preview::CheckedText("ordinary note".into(), 1);
         assert!(ordinary.refresh_cache());
         assert!(ordinary.has_current_policy());
         assert_eq!(ordinary.to_preview(1, &test.config), "1\tordinary note");
         for text in ["ASIA", REDACTED_PREVIEW] {
-            let mut old = Preview::CheckedText(text.to_owned(), POLICY_VERSION - 1);
+            let mut old = Preview::CheckedText(text.to_owned(), 1);
             assert!(old.refresh_cache());
             assert_eq!(old.text(), REDACTED_PREVIEW);
         }

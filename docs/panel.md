@@ -77,11 +77,13 @@ configuration and GTK widget tree. Wofi settings and stylesheets can differ.
 Search results and details use the sanitized preview cached in the index,
 including redaction and the configured `preview_width`. Labels display plain
 text. The size comes from filesystem metadata for the indexed regular file.
-For retained sensitive content, this is the original byte count. A length-only entry
-shows the original byte and Unicode character counts from its safe summary,
-even at preview width zero. A missing or nonregular file shows “Size unknown.” The panel never opens the original
-to construct a preview. It opens generated thumbnails by number inside the
-user-owned, private `thumbs` directory and skips symlinked paths.
+For retained sensitive content, this is the original byte count. For length-only
+entries, the preview shows the original byte count and, for valid UTF-8, the
+Unicode scalar count, even at preview width zero. A missing or nonregular file
+shows “Size unknown.”
+The panel never opens the original to construct a preview. It opens generated
+thumbnails by number inside the user-owned, private `thumbs` directory and
+skips symlinked paths.
 
 The history lock is released while the panel is open. On selection, cliprust
 checks the current index and opens the selected regular file under the lock.

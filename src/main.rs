@@ -58,7 +58,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    Store,
+    Store {
+        /// Store only length counts for CLIPBOARD_STATE=sensitive events (normally skipped)
+        #[arg(long)]
+        count_marked: bool,
+    },
     /// Open the searchable GTK clipboard picker
     Panel {
         /// Print the selected history ID instead of copying the original
@@ -115,13 +119,22 @@ enum Output {
 
 fn run(args: Cli) -> io::Result<bool> {
     // wl-paste --watch binds this state to the offered clipboard contents,
-    // including x-kde-passwordManagerHint. Skip before reading sensitive stdin
-    // or creating/loading any configuration or history files.
-    if matches!(args.cmd, Commands::Store)
-        && std::env::var_os("CLIPBOARD_STATE").is_some_and(|state| state == "sensitive")
-    {
-        return Ok(true);
-    }
+    // including x-kde-passwordManagerHint. Resolve marked input before any
+    // configuration or database access. Only a finished summary leaves here.
+    let marked_summary = match args.cmd {
+        Commands::Store { count_marked }
+            if std::env::var_os("CLIPBOARD_STATE").is_some_and(|state| state == "sensitive") =>
+        {
+            if !count_marked {
+                return Ok(true);
+            }
+            let Some(summary) = sensitive::count_marked(&mut io::stdin().lock())? else {
+                return Ok(true);
+            };
+            Some(summary)
+        }
+        _ => None,
+    };
     let config_path = match &args.config {
         Some(path) => path.clone(),
         None => config::default_config_path()?,
@@ -150,7 +163,10 @@ fn run(args: Cli) -> io::Result<bool> {
 
     // A pipeline's producer may also need the database lock. Consume all input
     // before taking it so commands such as `list | delete` cannot deadlock.
-    let command = read_command(args.cmd, &mut io::stdin().lock())?;
+    let command = match marked_summary {
+        Some(summary) => PreparedCommand::Store(summary.into_bytes()),
+        None => read_command(args.cmd, &mut io::stdin().lock())?,
+    };
     if let PreparedCommand::Store(input) = &command {
         if input.is_empty() || input.iter().all(u8::is_ascii_whitespace) {
             return Ok(false);
@@ -302,13 +318,13 @@ fn load_config(path: &std::path::Path, initialize: bool) -> io::Result<config::C
 
 fn read_command(command: Commands, reader: &mut impl Read) -> io::Result<PreparedCommand> {
     match command {
-        Commands::Store | Commands::Decode | Commands::Delete => {
+        Commands::Store { .. } | Commands::Decode | Commands::Delete => {
             let mut input = Vec::new();
             reader
                 .read_to_end(&mut input)
                 .map_err(|error| with_context(error, "failed to read standard input"))?;
             match command {
-                Commands::Store => Ok(PreparedCommand::Store(input)),
+                Commands::Store { .. } => Ok(PreparedCommand::Store(input)),
                 Commands::Decode => get_index(&input).map(PreparedCommand::Decode),
                 Commands::Delete => get_index(&input).map(PreparedCommand::Delete),
                 _ => unreachable!(),

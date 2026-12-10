@@ -148,9 +148,11 @@ history directory.
 
 ## Privacy
 
-cliprust skips clipboard events marked `CLIPBOARD_STATE=sensitive` before reading
-stdin. By default it hides detected credentials in previews and retains the
-original bytes for `decode`. History files are unencrypted.
+By default, `cliprust store` skips clipboard events marked
+`CLIPBOARD_STATE=sensitive` before reading stdin. Use `store --count-marked`
+to record only their lengths. For unmarked events, the default policy hides
+detected credentials in previews and retains the original bytes for `decode`.
+History files are unencrypted.
 
 For length-only capture, detection limits, and removing previously captured
 secrets with `purge-sensitive --dry-run`, see [Sensitive storage](docs/sensitive-storage.md).
