@@ -134,8 +134,9 @@ cliprust --db-path ~/clipboard-history list
 ```
 
 Boolean switches enable their setting; omitting one preserves the configured
-value. Invalid configuration is reported rather than silently selecting another
-history directory.
+value. Omitted configuration keys use their defaults. An unknown key stops the
+command before it opens the database. The error identifies the file and key so
+you can correct the spelling.
 
 ## Privacy
 
