@@ -50,6 +50,17 @@ Select a previous entry with Wofi and copy its original content:
 cliprust list | wofi -d | cliprust decode | wl-copy
 ```
 
+To combine several text entries in selection order, mark them with Tab in fzf:
+
+```sh
+cliprust list | fzf --multi --no-sort | cliprust decode --multiple
+```
+
+By default, `--multiple` writes one newline between entries. Use
+`--separator ' | '` to change it or `--separator ''` to concatenate the original
+bytes directly. An empty selection, an invalid row, or an entry that cannot be
+opened makes decode fail before it writes any output.
+
 To show image thumbnails with Wofi or Rofi:
 
 ```sh
