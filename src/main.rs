@@ -1,5 +1,7 @@
 mod config;
+mod file_preview;
 mod history;
+mod panel;
 mod sensitive;
 use clap::Parser;
 use clap::Subcommand;
@@ -64,6 +66,12 @@ enum Commands {
     Resume,
     /// Print the recording state (paused or active).
     Status,
+    /// Open the searchable GTK clipboard picker
+    Panel {
+        /// Print the selected history ID instead of copying the original
+        #[arg(long)]
+        print_id: bool,
+    },
     List,
     Decode {
         /// Decode one selected entry per input line, in selection order
@@ -80,6 +88,12 @@ enum Commands {
         separator: Option<String>,
     },
     Delete,
+    /// Delete indexed entries whose original text contains recognizable credentials
+    PurgeSensitive {
+        /// Report matching IDs without deleting entries
+        #[arg(long)]
+        dry_run: bool,
+    },
     Clear,
     /// Remove indexed entries older than the given age
     Expire {
@@ -114,6 +128,7 @@ enum PreparedCommand {
     List,
     Decode(Selection),
     Delete(usize),
+    PurgeSensitive { dry_run: bool },
     Clear,
     Expire(Duration),
     Last,
@@ -125,6 +140,7 @@ enum Output {
     None,
     List,
     Entries(Vec<std::fs::File>, String),
+    Purge { ids: Vec<usize>, dry_run: bool },
     Line(Option<String>),
     Debug,
 }
@@ -148,13 +164,27 @@ fn run(args: Cli) -> io::Result<bool> {
         Some(path) => path.clone(),
         None => config::default_config_path()?,
     };
-    let mut config = load_config(&config_path)?;
+    let purging = matches!(args.cmd, Commands::PurgeSensitive { .. });
+    if purging && args.rebuild_db {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "purge-sensitive requires an existing index and cannot rebuild",
+        ));
+    }
+    let mut config = load_config(&config_path, !purging).map_err(|error| {
+        if purging {
+            // A TOML parsing error may quote the malformed configuration.
+            io::Error::new(error.kind(), "failed to read purge configuration")
+        } else {
+            error
+        }
+    })?;
     config.cli_override(&args)?;
     config.validate()?;
 
     match args.cmd {
         Commands::Pause | Commands::Resume => {
-            let _lock = lock_database(&config.db_dir_path)?;
+            let _lock = lock_database(&config, true)?;
             history::set_paused(&config, matches!(args.cmd, Commands::Pause))
                 .map_err(|error| with_context(error, "failed to set recording state"))?;
             return Ok(true);
@@ -169,6 +199,9 @@ fn run(args: Cli) -> io::Result<bool> {
             return Ok(true);
         }
         Commands::Store if history::is_paused(&config.db_dir_path)? => return Ok(true),
+        Commands::Panel { print_id } => {
+            return panel::run(&config, &config_path, print_id, args.rebuild_db);
+        }
         _ => {}
     }
 
@@ -181,16 +214,22 @@ fn run(args: Cli) -> io::Result<bool> {
         }
     }
 
-    let lock_file = lock_database(&config.db_dir_path)?;
+    let lock_file = lock_database(&config, !purging)?;
     // A pause may have completed while store was reading stdin or waiting for the lock.
     if matches!(command, PreparedCommand::Store(_)) && history::is_paused(&config.db_dir_path)? {
         return Ok(true);
     }
-
-    let mut clipboard_hist = if matches!(command, PreparedCommand::Expire(_)) {
-        history::ClipboardHistory::from_file(&config.db_dir_path)
-    } else {
-        load_history(&config, args.rebuild_db)
+    let mut clipboard_hist = match command {
+        PreparedCommand::Expire(_) => history::ClipboardHistory::from_file(&config.db_dir_path),
+        PreparedCommand::PurgeSensitive { .. } => {
+            history::ClipboardHistory::from_file(&config.db_dir_path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    "purge-sensitive requires readable, valid history metadata",
+                )
+            })
+        }
+        _ => load_history(&config, args.rebuild_db),
     }
     .map_err(|error| with_context(error, "failed to load history"))?;
     // Upgrade legacy preview metadata once, under the same lock and atomic
@@ -198,7 +237,9 @@ fn run(args: Cli) -> io::Result<bool> {
     // Content files are never read or changed by this metadata-only migration.
     if !matches!(
         command,
-        PreparedCommand::Decode(_) | PreparedCommand::Expire(_)
+        PreparedCommand::Decode(_)
+            | PreparedCommand::Expire(_)
+            | PreparedCommand::PurgeSensitive { .. }
     ) && clipboard_hist.refresh_preview_cache()
     {
         save_history(&mut clipboard_hist, &config)?;
@@ -223,6 +264,10 @@ fn run(args: Cli) -> io::Result<bool> {
             .map_err(|error| with_context(error, "failed to delete entry"))
             .and_then(|()| save_history(&mut clipboard_hist, &config))
             .map(|()| Output::None),
+        PreparedCommand::PurgeSensitive { dry_run } => clipboard_hist
+            .purge_sensitive(&config, dry_run)
+            .map(|ids| Output::Purge { ids, dry_run })
+            .map_err(|error| with_context(error, "failed to purge sensitive entries")),
         PreparedCommand::Clear => clipboard_hist
             .clear(&config)
             .map_err(|error| with_context(error, "failed to clear history"))
@@ -240,7 +285,8 @@ fn run(args: Cli) -> io::Result<bool> {
 
     // Recovery must finish while the lock is held. A failed decode can recover
     // missing files, but a failed write must not reimport partially deleted data.
-    if clipboard_hist.needs_rebuild
+    if !purging
+        && clipboard_hist.needs_rebuild
         && config.rebuild_on_access_failure
         && (output.is_ok() || recover_failed_decode)
     {
@@ -274,10 +320,12 @@ fn run(args: Cli) -> io::Result<bool> {
     Ok(succeeded)
 }
 
-fn lock_database(path: &std::path::Path) -> io::Result<std::fs::File> {
-    history::create_private_dir(path)
-        .map_err(|error| with_context(error, "failed to create database directory"))?;
-    let lock_path = path.join(".cliprust.lock");
+fn lock_database(config: &config::Config, create_directory: bool) -> io::Result<std::fs::File> {
+    if create_directory {
+        history::create_private_dir(&config.db_dir_path)
+            .map_err(|error| with_context(error, "failed to create database directory"))?;
+    }
+    let lock_path = config.db_dir_path.join(".cliprust.lock");
     let mut lock_options = std::fs::OpenOptions::new();
     lock_options.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -293,11 +341,14 @@ fn lock_database(path: &std::path::Path) -> io::Result<std::fs::File> {
     Ok(lock_file)
 }
 
-fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
+fn load_config(path: &std::path::Path, initialize: bool) -> io::Result<config::Config> {
     match config::Config::from_file(path) {
         Ok(config) => Ok(config),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let config = config::default_config()?;
+            if !initialize {
+                return Ok(config);
+            }
             match config.to_file(path) {
                 Ok(()) => Ok(config),
                 // Another process may have initialized the config meanwhile.
@@ -333,9 +384,11 @@ fn read_command(command: Commands, reader: &mut impl BufRead) -> io::Result<Prep
             }))
         }
         Commands::Delete => get_index(&read_input(reader)?).map(PreparedCommand::Delete),
+        Commands::Panel { .. } => unreachable!("panel uses its own snapshot and selection locks"),
         Commands::List => Ok(PreparedCommand::List),
         Commands::Clear => Ok(PreparedCommand::Clear),
         Commands::Expire { older_than } => Ok(PreparedCommand::Expire(older_than)),
+        Commands::PurgeSensitive { dry_run } => Ok(PreparedCommand::PurgeSensitive { dry_run }),
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),
@@ -392,6 +445,14 @@ fn write_output(
                     writer.write_all(separator.as_bytes())?;
                 }
                 io::copy(&mut file, writer)?;
+            }
+        }
+        Output::Purge { ids, dry_run } => {
+            let action = if dry_run { "Would purge" } else { "Purged" };
+            let noun = if ids.len() == 1 { "entry" } else { "entries" };
+            writeln!(writer, "{action} {} {noun}", ids.len())?;
+            for id in ids {
+                writeln!(writer, "{id}")?;
             }
         }
         Output::Line(line) => {

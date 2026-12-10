@@ -1,5 +1,5 @@
-use crate::config::{Config, ThumbMode};
-use crate::sensitive::{is_sensitive, POLICY_VERSION, REDACTED_PREVIEW};
+use crate::config::{Config, SensitiveStorage, ThumbMode};
+use crate::sensitive::{self, is_sensitive, POLICY_VERSION, REDACTED_PREVIEW};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -209,7 +209,7 @@ impl Preview {
         if self.has_current_policy() {
             return false;
         }
-        let redact = self.text() == REDACTED_PREVIEW || is_sensitive(self.text());
+        let redact = sensitive::is_sensitive_cache(self.text());
         let cached_text = |text: &mut String| {
             if redact {
                 REDACTED_PREVIEW.to_owned()
@@ -228,13 +228,24 @@ impl Preview {
         true
     }
 
+    // These values must bypass both truncation and thumbnail rendering in every picker.
+    fn protected_text(&self) -> Option<&str> {
+        let text = self.text();
+        if sensitive::is_length_summary(text) {
+            Some(text)
+        } else if text == REDACTED_PREVIEW
+            || (!self.has_current_policy() && sensitive::is_sensitive_cache(text))
+        {
+            Some(REDACTED_PREVIEW)
+        } else {
+            None
+        }
+    }
+
     fn to_preview(&self, index: usize, config: &Config) -> String {
         let text = self.text();
-        // Legacy/stale previews remain safe before migration. Current previews
-        // reuse their persisted classification instead of scanning on each list.
-        // Return before thumbnail formatting so redacted images cannot show icons.
-        if text == REDACTED_PREVIEW || (!self.has_current_policy() && is_sensitive(text)) {
-            return format!("{index}\t{REDACTED_PREVIEW}");
+        if let Some(protected) = self.protected_text() {
+            return format!("{index}\t{protected}");
         }
         // Sanitize old database previews as well as newly stored ones. Control
         // bytes in text must not inject picker metadata or extra output rows.
@@ -267,7 +278,21 @@ impl Preview {
     fn from_bytes(bytes: &[u8], index: usize, config: &Config) -> Self {
         let kind = infer::get(bytes);
         let preview = match kind {
-            Some(kind) => format!("{} {}", kind.mime_type(), size_to_string(bytes.len())),
+            Some(kind)
+                if sensitive::is_text_format(kind)
+                    && sensitive::sensitive_text(bytes).is_some() =>
+            {
+                REDACTED_PREVIEW.to_owned()
+            }
+            Some(kind) => {
+                let mime = kind.mime_type();
+                let summary = crate::file_preview::summary(mime, bytes);
+                format!(
+                    "{} {}",
+                    summary.as_deref().unwrap_or(mime),
+                    size_to_string(bytes.len())
+                )
+            }
             None => {
                 // At most four bytes per Unicode character are needed for the
                 // 500-character cache. Avoid copying a whole large binary blob
@@ -298,10 +323,19 @@ impl Preview {
                 }
             }
         };
-        if kind.is_some_and(|kind| kind.matcher_type() == infer::MatcherType::Image) {
-            if let Some(file) = try_generate_thumb(bytes, index, config) {
-                return Self::CheckedThumb(preview, file, POLICY_VERSION);
+        // Trimming or truncating ordinary input must never manufacture a marker.
+        if sensitive::is_length_summary(&preview) && preview.as_bytes() != bytes {
+            return Self::CheckedText(REDACTED_PREVIEW.to_owned(), POLICY_VERSION);
+        }
+        let thumb = match kind {
+            Some(kind) if kind.matcher_type() == infer::MatcherType::Image => {
+                image_thumbnail(bytes)
             }
+            Some(kind) if kind.extension() == "wav" => crate::file_preview::waveform(bytes),
+            _ => None,
+        };
+        if let Some(file) = thumb.and_then(|image| write_thumbnail(&image, index, config)) {
+            return Self::CheckedThumb(preview, file, POLICY_VERSION);
         }
         Self::CheckedText(preview, POLICY_VERSION)
     }
@@ -340,6 +374,13 @@ impl ClipboardHistory {
                 "max_items must be greater than zero",
             ));
         }
+        let summary = match config.sensitive_storage {
+            SensitiveStorage::LengthOnly => {
+                sensitive::sensitive_text(content).map(sensitive::length_summary)
+            }
+            SensitiveStorage::Redact => None,
+        };
+        let content = summary.as_ref().map_or(content, |text| text.as_bytes());
         let dedupe_depth = self.history.len().min(config.max_dedupe_depth);
         // Reuse one bounded buffer for all candidates, sized for short text too.
         let mut buffer = vec![
@@ -446,6 +487,40 @@ impl ClipboardHistory {
         }
     }
 
+    /// Build panel rows from indexed metadata alone. Legacy previews may still
+    /// need classification, even when the backing file is missing.
+    pub fn panel_rows(&self, config: &Config) -> Vec<crate::panel::Row> {
+        self.history
+            .iter()
+            .rev()
+            .map(|&id| {
+                let preview = &self.bytes_map[&id].preview;
+                let protected = preview.protected_text();
+                let mut display = String::new();
+                let privacy = if let Some(label) = protected {
+                    display.push_str(label);
+                    Some(if label == REDACTED_PREVIEW {
+                        "redacted"
+                    } else {
+                        "length-only"
+                    })
+                } else {
+                    append_preview_text(&mut display, preview.text(), config.preview_width);
+                    None
+                };
+                let has_thumbnail = privacy.is_none()
+                    && config.panel.show_images
+                    && preview
+                        .thumbnail()
+                        .is_some_and(|name| name == format!("{id}.png"));
+                let metadata = fs::symlink_metadata(config.db_dir_path.join(id.to_string()))
+                    .ok()
+                    .filter(fs::Metadata::is_file);
+                crate::panel::Row::new(id, display, privacy, has_thumbnail, metadata)
+            })
+            .collect()
+    }
+
     pub fn list_entries(&self, config: &Config, output: &mut impl Write) -> io::Result<()> {
         for index in self.history.iter().rev() {
             if let Some(entry) = self.bytes_map.get(index) {
@@ -525,6 +600,51 @@ impl ClipboardHistory {
             self.dirty = true;
         }
         Ok(())
+    }
+
+    pub fn purge_sensitive(&mut self, config: &Config, dry_run: bool) -> io::Result<Vec<usize>> {
+        #[cfg(unix)]
+        let directory = Some(File::open(&config.db_dir_path)?);
+        #[cfg(not(unix))]
+        let directory = None;
+        let mut ids = Vec::new();
+        let mut bytes = Vec::new();
+        for &index in &self.history {
+            let (mut file, metadata) = self.bytes_map[&index].open(config, directory.as_ref())?;
+            bytes.clear();
+            if metadata.len() > sensitive::SNIFF_BYTES as u64 {
+                bytes.resize(sensitive::SNIFF_BYTES, 0);
+                file.read_exact(&mut bytes)?;
+                if !sensitive::may_be_text(&bytes) {
+                    continue;
+                }
+            }
+            file.read_to_end(&mut bytes)?;
+            if sensitive::sensitive_text(&bytes).is_some() {
+                ids.push(index);
+            }
+        }
+        if dry_run || ids.is_empty() {
+            return Ok(ids);
+        }
+
+        // Finish all fallible discovery before changing the index. Legacy
+        // thumbnails may have extensions absent from today's preview metadata.
+        let thumbnails = numbered_thumbnails(&config.db_dir_path)?;
+        let matches: HashSet<_> = ids.iter().copied().collect();
+        self.pending_thumbnails.extend(
+            thumbnails
+                .into_iter()
+                .filter_map(|(id, name)| matches.contains(&id).then_some(name)),
+        );
+        self.history.retain(|id| !matches.contains(id));
+        for id in &ids {
+            self.pending_deletions
+                .push(self.bytes_map.remove(id).unwrap());
+        }
+        self.dirty = true;
+        self.save(config)?;
+        Ok(ids)
     }
 
     pub fn last(&self, config: &Config) -> Option<String> {
@@ -741,13 +861,15 @@ fn content_index(name: &str) -> Option<usize> {
 }
 
 fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
-    let thumbnails = match fs::read_dir(path.join("thumbs")) {
-        Ok(thumbnails) => thumbnails,
+    let directory = path.join("thumbs");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(invalid_data("thumbnail path is not a directory")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
-    };
+    }
     let mut files = Vec::new();
-    for thumbnail in thumbnails {
+    for thumbnail in fs::read_dir(directory)? {
         let thumbnail = thumbnail?;
         if !thumbnail.file_type()?.is_file() {
             continue;
@@ -769,7 +891,7 @@ fn numbered_thumbnails(path: &Path) -> io::Result<Vec<(usize, String)>> {
     Ok(files)
 }
 
-fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<String> {
+fn image_thumbnail(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -779,7 +901,10 @@ fn try_generate_thumb(bytes: &[u8], index: usize, config: &Config) -> Option<Str
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    let image = image.thumbnail(256, 256);
+    Some(image.thumbnail(256, 256))
+}
+
+fn write_thumbnail(image: &image::DynamicImage, index: usize, config: &Config) -> Option<String> {
     // Always encode as PNG: not every recognized input format has an encoder.
     let file = format!("{index}.png");
     let directory = config.db_dir_path.join("thumbs");
@@ -999,6 +1124,125 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn length_only_stores_dedupes_and_recovers_only_the_full_payload_counts() {
+        let mut test = TestHistory::new();
+        test.config.sensitive_storage = SensitiveStorage::LengthOnly;
+        test.config.preview_width = 0;
+        let path = &test.config.db_dir_path;
+        let value = "synthetic-only-one";
+        let source = format!("  {}🙂e\u{301}\npassword={value}\t\n", "文".repeat(3000));
+        let summary = format!(
+            "[sensitive content] ({} bytes, {} characters)",
+            source.len(),
+            source.chars().count()
+        );
+        let mut history = ClipboardHistory::new();
+        history.add_entry(source.as_bytes(), &test.config).unwrap();
+        history
+            .add_entry(
+                source.replace(value, "synthetic-only-two").as_bytes(),
+                &test.config,
+            )
+            .unwrap();
+        history.save(&test.config).unwrap();
+        assert_eq!(history.history, [1]);
+        assert_eq!(fs::read(path.join("1")).unwrap(), summary.as_bytes());
+        let files: HashSet<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["1", "db"].map(std::ffi::OsString::from).into());
+        let metadata = fs::read(path.join("db")).unwrap();
+        for fragment in ["synthetic-only", "password=", "文"] {
+            assert!(!metadata
+                .windows(fragment.len())
+                .any(|part| part == fragment.as_bytes()));
+        }
+        for mut recovered in [
+            ClipboardHistory::from_file(path).unwrap(),
+            ClipboardHistory::rebuild_from_dir(path, &test.config).unwrap(),
+        ] {
+            assert_eq!(recovered.bytes_map[&1].preview.text(), summary);
+            let row = toml::Value::try_from(&recovered.panel_rows(&test.config)[0]).unwrap();
+            assert_eq!(row["preview"].as_str(), Some(summary.as_str()));
+            assert_eq!(row["privacy"].as_str(), Some("length-only"));
+            assert_eq!(row["has_thumbnail"].as_bool(), Some(false));
+            let mut rows = Vec::new();
+            recovered.list_entries(&test.config, &mut rows).unwrap();
+            assert_eq!(rows, format!("1\t{summary}\n").as_bytes());
+            let mut decoded = String::new();
+            recovered
+                .open_entry(1, &test.config)
+                .unwrap()
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, summary);
+        }
+    }
+
+    #[test]
+    fn purge_plans_from_complete_indexed_text_and_cleans_legacy_thumbnails() {
+        let mut test = TestHistory::new();
+        test.config.sync_writes = true;
+        let path = &test.config.db_dir_path;
+        let mut history = ClipboardHistory::new();
+        let retained = format!(
+            "{}\nhttps://example.invalid/?sig=demo",
+            "note ".repeat(2000)
+        );
+        history
+            .add_entry(retained.as_bytes(), &test.config)
+            .unwrap();
+        test.config.sensitive_storage = SensitiveStorage::LengthOnly;
+        history.add_entry(b"ASIA", &test.config).unwrap();
+        // A stale preview is insufficient evidence to delete the original.
+        history.bytes_map.get_mut(&2).unwrap().preview = Preview::Text(REDACTED_PREVIEW.to_owned());
+        let mut unknown_binary = b"password=demo".to_vec();
+        unknown_binary.resize(9000, b' ');
+        unknown_binary.push(0xff);
+        history.add_entry(&unknown_binary, &test.config).unwrap();
+        let mut image = png();
+        image.extend_from_slice(b"password=demo");
+        history.add_entry(&image, &test.config).unwrap();
+        assert_eq!(fs::read(path.join("3")).unwrap(), unknown_binary);
+        assert_eq!(fs::read(path.join("4")).unwrap(), image);
+        let thumbs = path.join("thumbs");
+        fs::write(thumbs.join("1.jpg"), b"legacy thumbnail").unwrap();
+        fs::write(thumbs.join("1.webp"), b"unreferenced thumbnail").unwrap();
+        history.bytes_map.get_mut(&1).unwrap().preview =
+            Preview::Thumb("old preview".into(), "1.jpg".into());
+        history
+            .add_entry(retained.as_bytes(), &test.config)
+            .unwrap();
+        history.save(&test.config).unwrap();
+        let before = fs::read(path.join("db")).unwrap();
+        fs::write(path.join("99"), b"password=unindexed").unwrap();
+        assert_eq!(history.purge_sensitive(&test.config, true).unwrap(), [1]);
+        assert_eq!(fs::read(path.join("db")).unwrap(), before);
+        assert_eq!(fs::read(path.join("1")).unwrap(), retained.as_bytes());
+        fs::rename(path.join("5"), path.join("missing")).unwrap();
+        assert!(history.purge_sensitive(&test.config, false).is_err());
+        assert_eq!(fs::read(path.join("db")).unwrap(), before);
+        assert!(path.join("1").exists());
+        fs::rename(path.join("missing"), path.join("5")).unwrap();
+
+        assert_eq!(history.purge_sensitive(&test.config, false).unwrap(), [1]);
+        assert_eq!(
+            ClipboardHistory::from_file(path).unwrap().history,
+            [2, 3, 4, 5]
+        );
+        for removed in [path.join("1"), thumbs.join("1.jpg"), thumbs.join("1.webp")] {
+            assert!(!removed.exists());
+        }
+        assert!(thumbs.join("4.png").exists());
+        assert!(path.join("99").exists());
+        assert!(history
+            .purge_sensitive(&test.config, false)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1290,6 +1534,11 @@ mod tests {
         history.save(&test.config).unwrap();
 
         let mut loaded = ClipboardHistory::from_file(&test.config.db_dir_path).unwrap();
+        let row = toml::Value::try_from(&loaded.panel_rows(&test.config)[0]).unwrap();
+        assert_eq!(row["preview"].as_str(), Some(REDACTED_PREVIEW));
+        assert_eq!(row["bytes"].as_integer(), Some(secret.len() as i64));
+        assert_eq!(row["has_thumbnail"].as_bool(), Some(false));
+
         assert!(loaded.refresh_preview_cache());
         assert!(loaded.dirty);
         assert_eq!(loaded.bytes_map[&1].preview.text(), "ordinary note");
@@ -1375,6 +1624,11 @@ mod tests {
         assert!(ordinary.refresh_cache());
         assert!(ordinary.has_current_policy());
         assert_eq!(ordinary.to_preview(1, &test.config), "1\tordinary note");
+        for text in ["ASIA", REDACTED_PREVIEW] {
+            let mut old = Preview::CheckedText(text.to_owned(), POLICY_VERSION - 1);
+            assert!(old.refresh_cache());
+            assert_eq!(old.text(), REDACTED_PREVIEW);
+        }
     }
 
     #[test]
@@ -1653,16 +1907,42 @@ mod tests {
     }
 
     #[test]
-    fn invalid_image_data_falls_back_to_text_without_losing_content() {
-        let test = TestHistory::new();
-        let bytes = b"\x89PNG\r\n\x1a\ninvalid image data";
+    fn file_previews_survive_reload_and_decode_preserves_original_bytes() {
+        let mut test = TestHistory::new();
+        // One little-endian 16-bit PCM sample at 8 kHz.
+        let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\x80";
+        let cases = [
+            (b"%PDF-1.7\n%private\xff\0".as_slice(), "PDF 1.7", None),
+            (b"%PDF-1.77\n%private", "application/pdf", None),
+            (b"PK\x03\x04truncated archive", "application/zip", None),
+            (b"\x89PNG\r\n\x1a\ninvalid image data", "image/png", None),
+            (wave, "WAV 1 ch 8000 Hz <1 ms", Some("5.png")),
+        ];
         let mut history = ClipboardHistory::new();
-        history.add_entry(bytes, &test.config).unwrap();
-        assert!(matches!(
-            history.bytes_map[&1].preview,
-            Preview::CheckedText(_, POLICY_VERSION)
-        ));
-        assert_eq!(fs::read(test.config.db_dir_path.join("1")).unwrap(), bytes);
+        for (bytes, _, _) in cases {
+            history.add_entry(bytes, &test.config).unwrap();
+        }
+        history.save(&test.config).unwrap();
+        let mut loaded = ClipboardHistory::from_file(&test.config.db_dir_path).unwrap();
+        for (i, (bytes, label, thumbnail)) in cases.iter().enumerate() {
+            let index = i + 1;
+            let preview = &loaded.bytes_map[&index].preview;
+            assert!(preview.has_current_policy());
+            assert_eq!(preview.thumbnail(), *thumbnail);
+            assert_eq!(preview.text(), format!("{label} {} B", bytes.len()));
+            let mut decoded = Vec::new();
+            loaded
+                .open_entry(index, &test.config)
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(&decoded, bytes);
+        }
+        test.config.preview_width = 5;
+        assert_eq!(
+            loaded.bytes_map[&1].preview.to_preview(1, &test.config),
+            "1\tPDF 1..."
+        );
     }
 
     #[test]
