@@ -114,9 +114,11 @@ rebuild_on_access_failure = false
   limit takes effect on the next store or rebuild.
 - `preview_width`: Maximum displayed preview characters. Sensitive placeholders
   remain fully visible.
-- `generate_thumb`: `"None"`, `"Wofi"`, or `"Rofi"`. Recognized images receive PNG
-  thumbnails of up to 256 by 256 pixels; failures retain a regular preview and
-  the original content.
+- `generate_thumb` accepts `"none"`, `"wofi"`, and `"rofi"` as well as the original
+  spellings `"None"`, `"Wofi"`, and `"Rofi"`. Cliprust writes the original spellings
+  when generating configuration files. Recognized images receive PNG thumbnails of
+  up to 256 by 256 pixels. If thumbnail generation fails, cliprust keeps the regular
+  preview and original content.
 - `sync_writes`: Synchronize affected history files and directories before
   returning. Defaults to `false`; see persistence below.
 - `rebuild_db_on_corrupt`: Rebuild corrupt metadata automatically. Defaults to
