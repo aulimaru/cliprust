@@ -58,6 +58,12 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     Store,
+    /// Stop recording new entries in this database.
+    Pause,
+    /// Resume recording new entries in this database.
+    Resume,
+    /// Print the recording state (paused or active).
+    Status,
     List,
     Decode {
         /// Decode one selected entry per input line, in selection order
@@ -146,6 +152,26 @@ fn run(args: Cli) -> io::Result<bool> {
     config.cli_override(&args)?;
     config.validate()?;
 
+    match args.cmd {
+        Commands::Pause | Commands::Resume => {
+            let _lock = lock_database(&config.db_dir_path)?;
+            history::set_paused(&config, matches!(args.cmd, Commands::Pause))
+                .map_err(|error| with_context(error, "failed to set recording state"))?;
+            return Ok(true);
+        }
+        Commands::Status => {
+            let paused = history::is_paused(&config.db_dir_path)?;
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                if paused { "paused" } else { "active" }
+            )?;
+            return Ok(true);
+        }
+        Commands::Store if history::is_paused(&config.db_dir_path)? => return Ok(true),
+        _ => {}
+    }
+
     // A pipeline's producer may also need the database lock. Consume all input
     // before taking it so commands such as `list | delete` cannot deadlock.
     let command = read_command(args.cmd, &mut io::stdin().lock())?;
@@ -155,29 +181,11 @@ fn run(args: Cli) -> io::Result<bool> {
         }
     }
 
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
+    let lock_file = lock_database(&config.db_dir_path)?;
+    // A pause may have completed while store was reading stdin or waiting for the lock.
+    if matches!(command, PreparedCommand::Store(_)) && history::is_paused(&config.db_dir_path)? {
+        return Ok(true);
     }
-    directory
-        .create(&config.db_dir_path)
-        .map_err(|error| with_context(error, "failed to create database directory"))?;
-    let lock_path = config.db_dir_path.join(".cliprust.lock");
-    let mut lock_options = std::fs::OpenOptions::new();
-    lock_options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        lock_options.mode(0o600);
-    }
-    let lock_file = lock_options
-        .open(lock_path)
-        .map_err(|error| with_context(error, "failed to open database lock"))?;
-    fs2::FileExt::lock_exclusive(&lock_file)
-        .map_err(|error| with_context(error, "failed to acquire database lock"))?;
 
     let mut clipboard_hist = if matches!(command, PreparedCommand::Expire(_)) {
         history::ClipboardHistory::from_file(&config.db_dir_path)
@@ -266,6 +274,25 @@ fn run(args: Cli) -> io::Result<bool> {
     Ok(succeeded)
 }
 
+fn lock_database(path: &std::path::Path) -> io::Result<std::fs::File> {
+    history::create_private_dir(path)
+        .map_err(|error| with_context(error, "failed to create database directory"))?;
+    let lock_path = path.join(".cliprust.lock");
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock_file = lock_options
+        .open(lock_path)
+        .map_err(|error| with_context(error, "failed to open database lock"))?;
+    fs2::FileExt::lock_exclusive(&lock_file)
+        .map_err(|error| with_context(error, "failed to acquire database lock"))?;
+    Ok(lock_file)
+}
+
 fn load_config(path: &std::path::Path) -> io::Result<config::Config> {
     match config::Config::from_file(path) {
         Ok(config) => Ok(config),
@@ -312,6 +339,9 @@ fn read_command(command: Commands, reader: &mut impl BufRead) -> io::Result<Prep
         Commands::Last => Ok(PreparedCommand::Last),
         Commands::SecondLast => Ok(PreparedCommand::SecondLast),
         Commands::Debug => Ok(PreparedCommand::Debug),
+        Commands::Pause | Commands::Resume | Commands::Status => {
+            unreachable!("recording controls are handled before reading stdin")
+        }
     }
 }
 
