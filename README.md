@@ -16,16 +16,17 @@ as Wofi or Rofi.
 
 ## Install
 
-Install with the [Rust toolchain](https://rustup.rs):
+Both install commands use the dependency versions recorded in `Cargo.lock`.
+To install from Git with the [Rust toolchain](https://rustup.rs):
 
 ```sh
-cargo install --git https://github.com/aulimaru/cliprust
+cargo install --locked --git https://github.com/aulimaru/cliprust
 ```
 
 To install a local checkout:
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
 
 The examples below also require `wl-clipboard` and the chosen picker.
